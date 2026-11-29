@@ -249,31 +249,39 @@ class TestRunOneTask(unittest.TestCase):
 
 
 class TestResolveProxy(unittest.TestCase):
-    """默认直连：只认 VIKACG_PROXY，全局代理变量不再回退。"""
+    """代理优先、直连兜底：显式 VIKACG_PROXY > 全局代理变量 > 直连。"""
 
     def test_explicit_proxy(self):
         with mock.patch.dict(os.environ, {"VIKACG_PROXY": "http://specific:1"}, clear=False):
             self.assertEqual(vc.resolve_proxy(), ("http://specific:1", "VIKACG_PROXY"))
 
-    def test_global_env_ignored(self):
-        # 青龙给任务注入 HTTPS_PROXY 时，站点仍应直连（走代理会撞 CF 风控出口）
+    def test_global_env_used_when_no_explicit(self):
+        # 没配 VIKACG_PROXY 时用环境里的全局代理（curl_cffi 下代理路由 100% 通）
         env = {"VIKACG_PROXY": "", "HTTPS_PROXY": "http://global:2",
-               "HTTP_PROXY": "http://global:2", "ALL_PROXY": "socks5://global:3"}
+               "HTTP_PROXY": "", "ALL_PROXY": ""}
         with mock.patch.dict(os.environ, env, clear=False):
-            self.assertEqual(vc.resolve_proxy(), ("", "直连"))
+            self.assertEqual(vc.resolve_proxy(), ("http://global:2", "HTTPS_PROXY"))
+
+    def test_direct_alias_ignores_global_env(self):
+        # 显式 none/direct 表示强制直连，即使有全局代理也不读
+        env = {"VIKACG_PROXY": "none", "HTTPS_PROXY": "http://global:2"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(vc.resolve_proxy()[0], "")
 
     def test_direct_aliases(self):
         for value in ("none", "direct", "DIRECT", "off", "0", "false"):
             with mock.patch.dict(os.environ, {"VIKACG_PROXY": value}, clear=False):
                 self.assertEqual(vc.resolve_proxy()[0], "", value)
 
-    def test_empty_means_direct(self):
-        with mock.patch.dict(os.environ, {"VIKACG_PROXY": "  "}, clear=False):
+    def test_empty_means_direct_when_no_global(self):
+        env = {"VIKACG_PROXY": "  "}
+        env.update({k: "" for k in vc.GLOBAL_PROXY_KEYS})
+        with mock.patch.dict(os.environ, env, clear=False):
             self.assertEqual(vc.resolve_proxy(), ("", "直连"))
 
 
 class TestEnvProxyFallback(unittest.TestCase):
-    """全局代理变量只作直连失败时的备用出口。"""
+    """全局代理变量读取（主路由与兜底共用同一个读取函数）。"""
 
     def test_reads_global_env(self):
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://g:2"}, clear=False):
@@ -283,6 +291,34 @@ class TestEnvProxyFallback(unittest.TestCase):
         env = {k: "" for k in vc.GLOBAL_PROXY_KEYS}
         with mock.patch.dict(os.environ, env, clear=False):
             self.assertEqual(vc.resolve_env_proxy(), ("", ""))
+
+
+class TestResolveFallbackProxy(unittest.TestCase):
+    """备用路由与主路由互补；显式强制直连时不配兜底（否则会绕过用户意图）。"""
+
+    def test_primary_proxy_falls_back_to_direct(self):
+        proxy, desc = vc.resolve_fallback_proxy("http://p:1")
+        self.assertEqual(proxy, "")
+        self.assertEqual(desc, "直连")
+
+    def test_primary_direct_uses_env_proxy(self):
+        with mock.patch.dict(os.environ, {"VIKACG_PROXY": "", "HTTPS_PROXY": "http://g:2"},
+                             clear=False):
+            proxy, desc = vc.resolve_fallback_proxy("")
+        self.assertEqual(proxy, "http://g:2")
+        self.assertIn("HTTPS_PROXY", desc)
+
+    def test_forced_direct_has_no_fallback(self):
+        # VIKACG_PROXY=none 是明确的「不走代理」，不能偷偷用环境代理兜底
+        env = {"VIKACG_PROXY": "none", "HTTPS_PROXY": "http://g:2"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(vc.resolve_fallback_proxy(""), ("", ""))
+
+    def test_direct_without_env_proxy_has_no_fallback(self):
+        env = {"VIKACG_PROXY": ""}
+        env.update({k: "" for k in vc.GLOBAL_PROXY_KEYS})
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(vc.resolve_fallback_proxy(""), ("", ""))
 
 
 class TestFailoverSession(unittest.TestCase):
@@ -748,6 +784,86 @@ class TestEnsureTokenNetworkFastFail(unittest.TestCase):
         self.assertIn("error", auth)
         self.assertIn("连接超时", auth["error"])
         ml.assert_not_called()
+
+
+class TestRequestStack(unittest.TestCase):
+    """请求栈：装了 curl_cffi 必须用 Chrome 指纹，否则会被 CF 挑战（实测 100% 403）。"""
+
+    def test_prefers_curl_cffi_when_available(self):
+        fake_module = mock.MagicMock()
+        fake_session = fake_module.Session.return_value
+        with mock.patch.object(vc, "cffi_requests", fake_module), \
+             mock.patch.object(vc, "HTTP_IMPERSONATE", "chrome"):
+            session = vc.make_session("http://p:1")
+        self.assertIs(session, fake_session)
+        kwargs = fake_module.Session.call_args.kwargs
+        self.assertEqual(kwargs["impersonate"], "chrome")
+        self.assertEqual(kwargs["proxies"], {"http": "http://p:1", "https": "http://p:1"})
+        self.assertFalse(kwargs["trust_env"])
+
+    def test_direct_uses_ipresolve_ipv4(self):
+        # 直连时必须强制 IPv4：AAAA 记录在大陆常被 reset，且 curl_options 对 curl_cffi 才有效
+        fake_module = mock.MagicMock()
+        with mock.patch.object(vc, "cffi_requests", fake_module), \
+             mock.patch.object(vc, "HTTP_IMPERSONATE", "chrome"):
+            vc.make_session("")
+        kwargs = fake_module.Session.call_args.kwargs
+        self.assertIn("curl_options", kwargs)
+        from curl_cffi.const import CurlOpt
+        self.assertEqual(kwargs["curl_options"], {CurlOpt.IPRESOLVE: 1})
+        self.assertNotIn("proxies", kwargs)
+
+    def test_falls_back_to_requests(self):
+        with mock.patch.object(vc, "cffi_requests", None), \
+             mock.patch.dict(os.environ, {"VIKACG_INSECURE": ""}, clear=False):
+            session = vc.make_session("")
+        self.assertIsInstance(session, vc.requests.Session)
+        self.assertFalse(session.trust_env)
+
+    def test_network_errors_cover_both_stacks(self):
+        # 两套库异常互不继承，漏掉 curl_cffi 的异常会让重试失效、直接崩栈
+        self.assertIn(vc.requests.RequestException, vc.NETWORK_ERRORS)
+        if vc.cffi_requests is not None:
+            self.assertIn(vc.cffi_requests.errors.RequestsError, vc.NETWORK_ERRORS)
+
+    def test_stack_label(self):
+        with mock.patch.object(vc, "cffi_requests", None):
+            self.assertIn("requests", vc.request_stack_label())
+        with mock.patch.object(vc, "cffi_requests", mock.MagicMock()), \
+             mock.patch.object(vc, "HTTP_IMPERSONATE", "chrome"):
+            self.assertEqual(vc.request_stack_label(), "curl_cffi/chrome")
+
+
+class TestDescribeCurlCffiErrors(unittest.TestCase):
+    """curl_cffi 的异常也要能正确分类（与 requests 互不继承）。
+
+    注意具体异常类在 cffi_requests.exceptions 下，errors 只有 4 个基类。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if vc.cffi_requests is None:
+            raise unittest.SkipTest("未安装 curl_cffi")
+        cls.ex = vc.cffi_requests.exceptions
+
+    def test_ssl_error_not_swallowed(self):
+        # SSLError 继承 ConnectionError，必须先特判成 TLS 而非笼统的连接失败
+        msg = vc.describe_network_error(self.ex.SSLError("x"))
+        self.assertIn("TLS", msg)
+
+    def test_timeout(self):
+        self.assertEqual(vc.describe_network_error(self.ex.Timeout("x")), "响应超时")
+
+    def test_connect_timeout(self):
+        self.assertEqual(vc.describe_network_error(self.ex.ConnectTimeout("x")), "连接超时")
+
+    def test_proxy_error(self):
+        self.assertIn("代理", vc.describe_network_error(self.ex.ProxyError("x")))
+
+    def test_connection_error(self):
+        msg = vc.describe_network_error(self.ex.ConnectionError("x"))
+        self.assertIn("连接失败", msg)
+        self.assertIn("VIKACG_PROXY", msg)
 
 
 if __name__ == "__main__":

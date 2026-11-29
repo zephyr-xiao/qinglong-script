@@ -9,8 +9,13 @@ cron: 23 8 * * *
 静默续期、失败才重新账密登录（缓存只存凭证不存密码，原子写 + 0600 收口）。设备指纹
 （X-Device-Code）与 token 绑定且随缓存持久化，避免每次运行换设备触发风控。
 连接类网络异常（超时/被掐/代理失败）与 Cloudflare 人机校验页自动重试 2 次并分类报错；
-业务 4xx/5xx 不重试。挑战页重试有效的原因：出口 IP 被风控才触发挑战，换一条 TCP 连接
-可能落到代理组里另一个干净出口（实测同一代理交替出现 403 挑战与 200）。
+业务 4xx/5xx 不重试。
+
+为什么用 curl_cffi（2026-11-29 实测结论，推翻了此前「出口 IP 被风控」的判断）：
+同一个代理出口 IP 下，requests 20/20 全 403「Just a moment...」，curl_cffi(chrome) 45/45
+全 200；直连时 requests 9/20、curl_cffi 约 50%（失败是成片 SSLError）。出口 IP 没变、
+只换客户端 TLS 指纹就通，说明 CF 判定依据是 TLS 指纹而非出口 IP。因此请求栈必须用
+curl_cffi 的 Chrome 指纹；未安装时回退 requests，但代理路由会退回 100% 403，只作兜底。
 
 接口探测结论（2026-10-07，源自前端 Nuxt bundle 逆向 + 真机验证）：
   POST /api/vikacg/v1/login          {"account","password","platform":"web"} → data.token/refreshToken
@@ -27,9 +32,10 @@ cron: 23 8 * * *
   VIKACG_NOTIFY_ONLY_FAIL true/false 仅失败时推送，默认 false
   VIKACG_TIMEOUT         HTTP 超时秒数，默认 30
   VIKACG_DEBUG           true/false 输出调试细节，默认 false
-  VIKACG_PROXY           可选代理，如 http://172.17.0.1:7890。默认直连（强制 IPv4），设
-                         none/direct 也表示直连；直连被掐断时自动用全局 HTTPS_PROXY 等
-                         作备用出口（全局变量不参与主路由选择）
+  VIKACG_PROXY           可选代理，如 http://172.17.0.1:7890。默认走环境里的
+                         HTTPS_PROXY 等全局代理（curl_cffi 下实测 100% 通），没配全局
+                         代理才直连；设 none/direct 表示强制直连。直连路由在 curl_cffi 下
+                         约 50% 成功率（成片 SSLError），所以代理优先、直连兜底
   VIKACG_INSECURE        true/false 跳过 TLS 证书校验（自签代理场景），默认 false
   VIKACG_BASE_URL        站点地址，默认 https://www.vikacg.cc（备用域名时改）
 作者: zephyr_xiao
@@ -65,7 +71,24 @@ except ImportError:
     print("❌ 缺少 requests 库，请在青龙面板「依赖管理」-「Python」中安装 requests")
     sys.exit(1)
 
-# 3. notify.py 兼容（青龙运行时把 notify.py 加入 sys.path；本地干跑找不到不报错）
+# 3. curl_cffi：站点前置 Cloudflare 的判定依据是客户端 TLS 指纹，普通 requests 的
+#    OpenSSL 指纹会被挑战（实测同一出口 IP 下 requests 100% 403、curl_cffi 100% 200）。
+#    已装时优先用它，未装回退 requests（可用性优先，但成功率会掉到约 50%）。
+try:
+    from curl_cffi import requests as cffi_requests
+
+    HTTP_IMPERSONATE = "chrome"
+except ImportError:
+    cffi_requests = None
+    HTTP_IMPERSONATE = None
+
+# 4. 两套库的异常体系互不继承，重试与容错必须同时覆盖；漏掉 curl_cffi 的异常会让
+#    重试逻辑失效并直接崩栈（ZodGame 踩过）
+NETWORK_ERRORS = (requests.RequestException,)
+if cffi_requests is not None:
+    NETWORK_ERRORS += (cffi_requests.errors.RequestsError,)
+
+# 5. notify.py 兼容（青龙运行时把 notify.py 加入 sys.path；本地干跑找不到不报错）
 _qinglong_send = None
 try:
     from notify import send as _qinglong_send  # type: ignore
@@ -106,11 +129,10 @@ BASE_URL = os.getenv("VIKACG_BASE_URL", "https://www.vikacg.cc").rstrip("/")
 API_BASE = BASE_URL + "/api/vikacg/v1"
 TOKEN_CACHE_FILE = Path(__file__).resolve().parent / "vikacg_token.json"
 
-# 站点直连可达：真正的问题是 IPv6（AAAA 记录在大陆常被 reset）和代理出口被 CF 风控。
-# 因此默认直连并强制 IPv4，不再回退 HTTPS_PROXY 之类全局代理变量（青龙常给任务注入），
-# 只有显式设置 VIKACG_PROXY 才走代理。
+# 路由：代理优先、直连兜底。
+# 依据 2026-11-29 实测——curl_cffi+代理 45/45 全 200，curl_cffi 直连约 50%（成片 SSLError，
+# 大陆到 Cloudflare 的 reset 是成片出现的）。直连兜底仍然保留：代理挂了任务还能靠重试自愈。
 DIRECT_ALIASES = ("none", "direct", "off", "0", "false")
-# 全局代理变量只在「直连被掐断」时作为备用出口，不参与主路由选择
 GLOBAL_PROXY_KEYS = (
     "HTTPS_PROXY", "https_proxy",
     "HTTP_PROXY", "http_proxy",
@@ -162,24 +184,42 @@ def parse_credentials(env_value: str):
 
 
 def resolve_proxy() -> tuple:
-    """解析代理配置，返回 (代理地址, 来源说明)。默认返回直连。
+    """解析主路由，返回 (代理地址, 来源说明)。代理优先、直连兜底。
 
-    只认 VIKACG_PROXY：青龙常给任务注入全局 HTTPS_PROXY，撞上被 Cloudflare 风控的
-    数据中心出口就整站 403 挑战，所以这里刻意不回退全局代理变量。
-    值为 none/direct/off 等也按直连处理，方便在面板里显式声明。
+    顺序：显式 VIKACG_PROXY → 环境里的 HTTPS_PROXY 等 → 直连。
+    显式设 none/direct/off 表示强制直连（不读全局代理变量，也不配兜底代理）。
+    依据：curl_cffi 下代理路由 100% 通、直连约 50%，所以默认优先用环境里的全局代理。
     """
     value = (os.getenv("VIKACG_PROXY") or "").strip()
-    if not value or value.lower() in DIRECT_ALIASES:
+    if value.lower() in DIRECT_ALIASES:
+        return "", "直连（VIKACG_PROXY 显式指定）"
+    if value:
+        return value, "VIKACG_PROXY"
+    env_proxy, env_name = resolve_env_proxy()
+    if env_proxy:
+        return env_proxy, env_name
+    return "", "直连"
+
+
+def resolve_fallback_proxy(primary_proxy: str) -> tuple:
+    """按主路由决定备用路由，返回 (代理地址, 描述)。
+
+    主路由是代理 → 备用直连（空串）；主路由是直连 → 备用环境代理（有就配）。
+    显式 VIKACG_PROXY=none 时主路由是直连，但用户明确要求不走代理，此时不配兜底，
+    否则「强制直连」会被兜底代理悄悄绕过。
+    """
+    if primary_proxy:
         return "", "直连"
-    return value, "VIKACG_PROXY"
+    if (os.getenv("VIKACG_PROXY") or "").strip().lower() in DIRECT_ALIASES:
+        return "", ""
+    env_proxy, env_source = resolve_env_proxy()
+    if env_proxy:
+        return env_proxy, f"代理 {env_proxy}（来源 {env_source}）"
+    return "", ""
 
 
 def resolve_env_proxy() -> tuple:
-    """读取环境里的代理（仅作直连失败时的备用出口），返回 (代理地址, 变量名)。
-
-    青龙常给任务注入全局 HTTPS_PROXY，直连被掐断（大陆到 Cloudflare 的瞬时 reset
-    是成片出现的）时用它兜底，比整轮任务失败强；主路由仍是直连。
-    """
+    """读取环境里的全局代理，返回 (代理地址, 变量名)；没配返回空串。"""
     for name in GLOBAL_PROXY_KEYS:
         value = (os.getenv(name) or "").strip()
         if value:
@@ -188,10 +228,10 @@ def resolve_env_proxy() -> tuple:
 
 
 def force_ipv4():
-    """直连时只解析 IPv4：站点 A 记录稳定可用，AAAA 记录在大陆常被 reset。
+    """requests 回退路径专用：只解析 IPv4（AAAA 记录在大陆常被 reset）。
 
-    urllib3 在建立连接时调用 allowed_gai_family()，替换它就等于全局禁用 IPv6，
-    只影响当前进程，不动系统配置。
+    注意：它替换的是 urllib3 的 allowed_gai_family，对 curl_cffi 完全无效——curl_cffi
+    走自己的 libcurl 解析，必须在构造 Session 时传 curl_options={CurlOpt.IPRESOLVE: 1}。
     """
     try:
         from urllib3.util import connection as urllib3_connection
@@ -248,18 +288,38 @@ NETWORK_RETRY_DELAYS = (3, 6)
 
 
 def describe_network_error(e: Exception) -> str:
-    """把 requests 异常翻译成可排查的人话。判断顺序必须从特殊到一般：
-    ConnectTimeout/ProxyError/SSLError 都是 ConnectionError 的子类，反着判会被吞。"""
-    if isinstance(e, requests.exceptions.ConnectTimeout):
+    """把请求异常翻译成可排查的人话。
+
+    判断顺序必须从特殊到一般：ConnectTimeout/ProxyError/SSLError 都是 ConnectionError
+    的子类（curl_cffi 里 SSLError 也继承 ConnectionError），反着判会被吞成笼统的
+    「连接失败」。requests 与 curl_cffi 两套异常互不继承，逐个 isinstance 判。
+
+    注意 curl_cffi 的具体异常类在 requests.exceptions 下，requests.errors 只有 4 个
+    基类（RequestsError 等），拿它查 SSLError/Timeout 会全部落空。
+    """
+    exc_modules = [requests.exceptions]
+    if cffi_requests is not None:
+        exc_modules.append(cffi_requests.exceptions)
+
+    def is_kind(name):
+        """任一异常栈命中该类即算命中（两套库互不继承）。"""
+        for mod in exc_modules:
+            cls = getattr(mod, name, None)
+            if cls is not None and isinstance(e, cls):
+                return True
+        return False
+
+    if is_kind("ConnectTimeout"):
         return "连接超时"
-    if isinstance(e, requests.exceptions.ReadTimeout):
+    if is_kind("ReadTimeout") or is_kind("Timeout"):
         return "响应超时"
-    if isinstance(e, requests.exceptions.ProxyError):
-        return "代理连接失败（检查 VIKACG_PROXY 是否可用）"
-    if isinstance(e, requests.exceptions.SSLError):
-        return "TLS 握手失败（直连被掐断或代理异常）"
-    if isinstance(e, requests.exceptions.ConnectionError):
-        return "连接失败（直连与备用代理均不可达，检查网络或设 VIKACG_PROXY）"
+    if is_kind("ProxyError"):
+        return "代理连接失败（检查 VIKACG_PROXY / HTTPS_PROXY 是否可用）"
+    if is_kind("SSLError"):
+        # curl_cffi 下 SSLError 基本只出现在直连（TLS 指纹/握手被 CF 拦），代理路由极少见
+        return "TLS 握手被拦（直连常见，改走代理）"
+    if is_kind("ConnectionError"):
+        return "连接失败（直连与代理均不可达，检查网络或 VIKACG_PROXY / HTTPS_PROXY）"
     return str(e) or type(e).__name__
 
 
@@ -334,7 +394,7 @@ def build_headers(device_code: str, client_code: str, token: str = "") -> dict:
     return headers
 
 
-def api_post(session: "requests.Session", path: str, payload: dict, device_code: str,
+def api_post(session, path: str, payload: dict, device_code: str,
              client_code: str, token: str = "", timeout: int = 30) -> dict:
     """POST JSON 并返回 {http_code, json}。
 
@@ -350,7 +410,7 @@ def api_post(session: "requests.Session", path: str, payload: dict, device_code:
                 headers=build_headers(device_code, client_code, token),
                 timeout=timeout,
             )
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+        except NETWORK_ERRORS as e:
             if attempt >= len(NETWORK_RETRY_DELAYS):
                 raise NetworkError(f"网络请求失败：{describe_network_error(e)}") from e
             delay = NETWORK_RETRY_DELAYS[attempt]
@@ -371,8 +431,8 @@ def api_post(session: "requests.Session", path: str, payload: dict, device_code:
     except Exception:
         raw = resp.text or ""
         if is_cf_challenge(resp):
-            hint = ("Cloudflare 人机校验拦截（代理出口 IP 被风控），"
-                    "请在 mihomo 里换个节点或更换 VIKACG_PROXY 后重跑")
+            hint = ("Cloudflare 人机校验拦截（TLS 指纹被识别；确认已装 curl_cffi，"
+                    "并检查 VIKACG_PROXY / HTTPS_PROXY 代理路由是否可用）")
         elif looks_like_intercept_page(raw):
             hint = "疑似 CF/网关拦截页"
         else:
@@ -383,17 +443,29 @@ def api_post(session: "requests.Session", path: str, payload: dict, device_code:
 
 # ============ 会话与双路由 ============
 
-def make_session(proxy: str = "") -> "requests.Session":
-    """构造会话：proxy 为空即直连（强制 IPv4）。
+def make_session(proxy: str = ""):
+    """构造会话：装了 curl_cffi 用 Chrome TLS 指纹（过 CF 的关键），否则回退 requests。
 
-    trust_env 一律关闭，代理只由入参决定；否则 requests 会自己从环境变量里读代理，
-    绕过这里的主/备路由设计。
+    proxy 为空即直连。直连在 curl_cffi 下用 IPRESOLVE=IPv4 强制 A 记录（AAAA 在大陆常被
+    reset）；回退 requests 时用 force_ipv4()（改 urllib3，对 curl_cffi 无效）。
+    trust_env 一律关闭，代理只由入参决定，避免 requests/curl_cffi 自己从环境变量里读代理
+    绕过主/备路由设计。
     """
+    verify = not env_bool("VIKACG_INSECURE", False)
+    if cffi_requests is not None:
+        kwargs = {"impersonate": HTTP_IMPERSONATE, "verify": verify, "trust_env": False}
+        if proxy:
+            kwargs["proxies"] = {"http": proxy, "https": proxy}
+        else:
+            from curl_cffi.const import CurlOpt
+            kwargs["curl_options"] = {CurlOpt.IPRESOLVE: 1}
+        session = cffi_requests.Session(**kwargs)
+        session.headers.update({"User-Agent": USER_AGENT})
+        return session
+
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
-    # 默认校验 TLS 证书（登录请求含明文密码，禁校验有 MITM 风险）；
-    # 自签代理等场景用 VIKACG_INSECURE=true 显式放开
-    session.verify = not env_bool("VIKACG_INSECURE", False)
+    session.verify = verify
     session.trust_env = False
     if proxy:
         session.proxies.update({"http": proxy, "https": proxy})
@@ -402,12 +474,18 @@ def make_session(proxy: str = "") -> "requests.Session":
     return session
 
 
+def request_stack_label() -> str:
+    """请求栈标识，用于日志首行（排查时一眼看出走的是哪个指纹）。"""
+    if cffi_requests is not None:
+        return f"curl_cffi/{HTTP_IMPERSONATE}"
+    return "requests（未装 curl_cffi，CF 会挑战，成功率约 50%）"
+
+
 class FailoverSession:
     """主路由优先、连接类失败自动切备用路由的会话包装。
 
-    主路由默认直连（强制 IPv4，不会被 CF 风控），但大陆到 Cloudflare 的 reset 是
-    成片出现的，可能连续十几秒全部失败；此时用备用代理重发同一个请求，避免整轮任务
-    因瞬时网络抖动失败。主路由是代理时备用路由为直连，同理兜底。
+    主路由默认代理（curl_cffi 下 100% 通），备用路由直连（约 50%，靠重试自愈）；
+    显式 VIKACG_PROXY=none 时只有直连、无备用。代理临时挂掉时切直连，避免整轮任务失败。
     只接管 post()，其余行为由内层 Session 决定。
     """
 
@@ -421,7 +499,7 @@ class FailoverSession:
     def post(self, url, **kwargs):
         try:
             return self.primary.post(url, **kwargs)
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        except NETWORK_ERRORS:
             if self.fallback is None:
                 raise
             if not self.switched:
@@ -664,17 +742,18 @@ def main():
     debug = env_bool("VIKACG_DEBUG", False)
 
     proxy, proxy_source = resolve_proxy()
-    env_proxy, env_source = resolve_env_proxy()
 
     print("=" * 60)
     print(f"🚀 {title}  开始执行  {datetime.now():%Y-%m-%d %H:%M:%S}")
     print("=" * 60)
+    print(f"🧩 请求栈: {request_stack_label()}")
     if proxy:
         print(f"🌐 主路由: 代理 {proxy} （来源: {proxy_source}），直连兜底")
-    elif env_proxy:
-        print(f"🌐 主路由: 直连（强制 IPv4），被掐断时自动回退代理 {env_proxy}（来源: {env_source}）")
+    elif (os.getenv("VIKACG_PROXY") or "").strip().lower() in DIRECT_ALIASES:
+        print("🌐 主路由: 直连（VIKACG_PROXY 显式强制，不配兜底代理）")
     else:
-        print("🌐 直连（强制 IPv4，无可用代理兜底；要改走代理请设 VIKACG_PROXY）")
+        print("🌐 主路由: 直连（约 50% 成功率，成片 SSLError 靠重试自愈）；"
+              "配 HTTPS_PROXY 或 VIKACG_PROXY 可改走代理")
 
     accounts = parse_credentials(os.getenv("VIKACG_ACCOUNTS", ""))
     if not accounts:
@@ -686,13 +765,14 @@ def main():
         sys.exit(1)
 
     print(f"📋 共发现 {len(accounts)} 个账号\n")
+    # 主路由优先、备用路由兜底；备用为空则不切换（如显式强制直连）
+    fallback_proxy, fallback_desc = resolve_fallback_proxy(proxy)
     if proxy:
-        session = FailoverSession(make_session(proxy), make_session(),
-                                  f"代理 {proxy}", "直连")
+        primary_desc = f"代理 {proxy}"
     else:
-        fallback = make_session(env_proxy) if env_proxy else None
-        session = FailoverSession(make_session(), fallback, "直连",
-                                  f"代理 {env_proxy}" if fallback else "")
+        primary_desc = "直连"
+    fallback = make_session(fallback_proxy) if fallback_proxy else None
+    session = FailoverSession(make_session(proxy), fallback, primary_desc, fallback_desc)
 
     results, success_cnt = [], 0
     for idx, (account, password) in enumerate(accounts, 1):
