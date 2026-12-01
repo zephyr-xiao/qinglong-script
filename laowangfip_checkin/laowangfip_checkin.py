@@ -6,13 +6,16 @@ cron: 30 8 * * *
 老王论坛（laowang.vip）Discuz 论坛 k_misign 插件每日签到。
 站点被墙，必须挂代理；登录/签到均需通过 tncode 滑块校验。
 
-为什么可以纯 requests（2026-10-10 实测）：
-  站点的 tncode 是未混淆的经典实现（/captcha/tn_code.js 带中文注释，HMAC 密钥明文
-  硬编码）。所谓 sign/track 只是：轨迹统计 -> JSON -> 与密钥逐字节 XOR -> base64，
-  再用 FNV-1a 对 trackStr+ts+offset+密钥 求签名。全部可在 Python 复现，因此无需
-  浏览器：直接取 /captcha/tncode.php 的三联图（带缺口背景 / 拼图块 / 完整背景），
-  用 OpenCV 差异法解出缺口位置，再按 JS 算法构造 payload 提交 /captcha/check.php
-  即可拿到 `<token>_ok`。服务端行为风控对"正常点数的人类轨迹"放行。
+为什么可以不用浏览器（2026-10-10 实测，2026-12-01 复查）：
+  HTTP 层用 curl_cffi 模拟 Chrome 的 TLS 指纹：站点对普通 requests 的指纹返回
+  Cloudflare 挑战（403 Just a moment），同一出口 impersonate=chrome 则正常 200。
+  滑块验证本身仍可纯 Python 复现：站点的 tncode 是未混淆的经典实现
+  （/captcha/tn_code.js 带中文注释，HMAC 密钥明文硬编码）。所谓 sign/track 只是：
+  轨迹统计 -> JSON -> 与密钥逐字节 XOR -> base64，再用 FNV-1a 对
+  trackStr+ts+offset+密钥 求签名。因此无需浏览器：直接取 /captcha/tncode.php 的
+  三联图（带缺口背景 / 拼图块 / 完整背景），用 OpenCV 差异法解出缺口位置，再按 JS
+  算法构造 payload 提交 /captcha/check.php 即可拿到 `<token>_ok`。服务端行为风控
+  对"正常点数的人类轨迹"放行。
 
 环境变量：
   LWFIP_ACCOUNTS          必填 用户名#密码，多账号用 & 或换行分隔
@@ -20,7 +23,7 @@ cron: 30 8 * * *
                           留空时自动回退青龙全局代理（HTTPS_PROXY/HTTP_PROXY/ALL_PROXY）
   LWFIP_PROXY_REQUIRED    可选 默认 false，true 时缺代理直接报错退出
   LWFIP_BASE_URLS         可选 逗号分隔的候选域名，按顺序探测，首个可用即采用；
-                          默认 https://laowang.vip,https://laowangfip372.vip
+                          默认 laowang.vip + 3 个当前可用的轮换域名
   LWFIP_BASE_URL          可选 兼容旧配置；设置后只用该域名、不做降级
   LWFIP_NOTIFY            可选 默认 true
   LWFIP_NOTIFY_ONLY_FAIL  可选 默认 false，true 时仅在有失败时推送
@@ -32,7 +35,7 @@ cron: 30 8 * * *
   LWFIP_COOKIE_CACHE      可选 默认 true，登录成功后会话 Cookie 落盘复用，
                           后续任务/重试直通签到跳过滑块；false 关闭
 
-依赖：requests、opencv-python-headless、numpy
+依赖：curl_cffi、opencv-python-headless、numpy
 作者: zephyr_xiao
 """
 
@@ -58,10 +61,18 @@ except Exception:
     pass
 
 try:
-    import requests
+    # curl_cffi 的 requests 是 requests 的兼容层，但底层走 libcurl 并能模拟浏览器
+    # TLS 指纹：站点对普通 requests 的指纹返回 Cloudflare 挑战（403 Just a moment），
+    # 同出口 impersonate=chrome 则正常 200。缺库时直接报错退出，不静默回退 requests
+    # ——回退后 CF 必拦，只会产出误导性的失败日志。
+    from curl_cffi import requests
 except ImportError:
-    print("❌ 缺少 requests 库，请在青龙面板「依赖管理」-「Python」中安装 requests")
+    print("❌ 缺少 curl_cffi 库，请在青龙面板「依赖管理」-「Python」中安装 curl_cffi")
     sys.exit(1)
+
+# curl_cffi 的网络异常统一继承 RequestException（含 ConnectionError/Timeout/SSLError），
+# 用元组便于以后扩展。
+NETWORK_ERRORS = (requests.exceptions.RequestException,)
 
 try:
     import cv2
@@ -105,10 +116,18 @@ def send_notify(title: str, content: str) -> bool:
     return False
 
 
-# ---------------- 站点常量（2026-11-21 复测） ----------------
+# ---------------- 站点常量（2026-12-01 复测） ----------------
 DEFAULT_BASE_URL = "https://laowang.vip"
-# 主域名对部分代理出口被 Cloudflare 整站拦截（403 Just a moment），备用域名同后端不拦
-DEFAULT_BASE_URLS = ("https://laowang.vip", "https://laowangfip372.vip")
+# laowang.vip 是永久主域名，但只对 Chrome 系 TLS 指纹放行（普通 requests 会被
+# CF 挑战，403 Just a moment）。后 3 个是站点当前的大陆可访问轮换域名
+# （38.12.165.x 段，不做 CF 质询），作为主域名不可用时的兜底。
+# 轮换域名随时会换，失效时优先排查这里。
+DEFAULT_BASE_URLS = (
+    "https://laowang.vip",
+    "https://laowang2cj95q.com",
+    "https://laowanglysq.com",
+    "https://laowang3ih2so.com",
+)
 LOGIN_PAGE_PATH = "/member.php?mod=logging&action=login"
 SIGN_PAGE_PATH = "/plugin.php?id=k_misign:sign"
 CAPTCHA_IMG_PATH = "/captcha/tncode.php"
@@ -120,7 +139,12 @@ AGE_GATE_COOKIE_NAME = "is_agree"
 AGE_GATE_COOKIE_VALUE = "1"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+      "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36")
+
+# 用 curl_cffi 的 "chrome" 别名（跟随库内最新 Chrome 指纹），不写死版本：
+# CF 只放行较新的 TLS 指纹——2026-12-01 实测 0.16.3 下 chrome(=150)/chrome136
+# 均 200，chrome124/chrome131 一律 403，旧指纹反而被拦。
+HTTP_IMPERSONATE = "chrome"
 
 # tncode 前端加密密钥（站点 /captcha/tn_code.js 明文硬编码）
 TNCODE_SECRET = "GWDiugh398huiw0ioOYGd0934hew"
@@ -155,7 +179,7 @@ def resolve_proxy(*specific_keys: str) -> tuple:
     """
     解析代理地址，返回 (代理地址, 来源变量名)，两者均可能为空字符串。
     优先级：脚本专属变量 > 青龙全局代理变量 > 空（直连）。
-    requests 的 Session.proxies 需显式赋值，不读环境变量，故此处统一取值。
+    curl_cffi 的 Session.proxies 需显式赋值，不读环境变量，故此处统一取值。
     """
     for name in (*specific_keys, *GLOBAL_PROXY_KEYS):
         value = (os.getenv(name) or "").strip()
@@ -259,10 +283,14 @@ def is_retryable_error(err_text: str) -> bool:
     retry_keywords = [
         "timeout", "timed out", "超时",
         "proxy", "代理",
+        # 登录/签到网络异常消息自带「网络异常」前缀，覆盖 curl_cffi 的
+        # "Failed to perform, curl: ..." / DNS / 连接重置等文本
+        "网络异常",
         # 收窄到具体网络异常名，避免页面正文里的 "connect"/"network" 等普通词误触发重试
         "connectionerror", "connection refused", "connection reset", "connection aborted",
         "newconnectionerror", "max retries", "sslerror", "read timed out",
         "connectionpool", "remotedisconnected", "incompleteread",
+        "could not connect", "could not resolve", "recv failure",
         # 滑块验证码类
         "验证码", "滑块", "captcha", "tncode",
         # 签到流程类
@@ -336,9 +364,12 @@ def cookie_cache_path(username: str, base_url: str = "") -> Path:
 def save_cookies_to_cache(session, username: str, base_url: str = "") -> bool:
     """把会话 Cookie 落盘，供后续任务/重试直通签到（跳过滑块）。"""
     try:
+        # curl_cffi 的 Cookies 直接迭代产出 cookie 名字符串，需从底层 jar 取
+        # Cookie 对象；requests 的 RequestsCookieJar 没有 .jar，回退到自身迭代。
+        jar = getattr(session.cookies, "jar", session.cookies)
         cookies = [
             {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
-            for c in session.cookies
+            for c in jar
         ]
         cookie_cache_path(username, base_url).write_text(
             json.dumps(cookies, ensure_ascii=False), encoding="utf-8"
@@ -737,7 +768,7 @@ def login_with_requests(session, base_url: str, username: str, password: str,
             return True, "登录成功"
         snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r.text)).strip()[:120]
         return False, f"登录失败（未检测到成功标志）: {snippet}"
-    except requests.exceptions.RequestException as e:
+    except NETWORK_ERRORS as e:
         return False, f"登录网络异常: {compact_error(e)}"
     except Exception as e:
         if debug:
@@ -847,7 +878,7 @@ def sign_with_requests(session, base_url: str, debug: bool, max_captcha_retry: i
         if err:
             return {"success": False, "error": f"签到失败: {err.group(0)[:100]}"}
         return {"success": False, "error": "签到结果未知（提交后未检测到已签到标记）"}
-    except requests.exceptions.RequestException as e:
+    except NETWORK_ERRORS as e:
         return {"success": False, "error": f"签到网络异常: {compact_error(e)}"}
     except Exception as e:
         if debug:
@@ -873,7 +904,7 @@ def probe_base_urls(candidates: list, proxy: str, timeout: int, debug: bool = Fa
         except AgeGateBlocked as e:
             records.append((base_url, str(e)))
             continue
-        except requests.exceptions.RequestException as e:
+        except NETWORK_ERRORS as e:
             records.append((base_url, f"网络异常: {compact_error(e)}"))
             continue
 
@@ -893,8 +924,10 @@ def probe_base_urls(candidates: list, proxy: str, timeout: int, debug: bool = Fa
 
 # ---------------- 单账号编排 ----------------
 def build_session(proxy: str, timeout: int):
-    """构造 requests.Session（UA/代理/超时统一挂载）。"""
-    session = requests.Session()
+    """构造 curl_cffi Session（Chrome TLS 指纹 + UA/代理/超时统一挂载）。"""
+    # impersonate 同时决定 TLS 指纹与默认请求头顺序，是绕过 CF 挑战的关键；
+    # 显式设置的 headers 会覆盖同名默认值。
+    session = requests.Session(impersonate=HTTP_IMPERSONATE)
     session.headers.update({
         "User-Agent": UA,
         "Accept-Language": "zh-CN,zh;q=0.9",

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-# 被测模块在上一级目录；缺 requests 时打桩后重载（保持与仓库其它脚本测试一致）
+# 被测模块在上一级目录；缺依赖时打桩后重载（保持与仓库其它脚本测试一致）
 _MOD_PATH = Path(__file__).resolve().parent.parent / "laowangfip_checkin.py"
 
 
@@ -28,18 +28,23 @@ def _load_module():
     # 脚本缺依赖会在 import 阶段 sys.exit；只对确实缺失的模块打桩，且绝不
     # 覆盖 sys.modules 里已存在的真实模块（同进程其它测试模块会被殃及）。
     # cv2/numpy 缺失时脚本可加载，但合成图用例无法运行 → 由 _HAS_CV_STACK 跳过。
-    for name in ("requests", "cv2", "numpy"):
+    for name in ("curl_cffi", "cv2", "numpy"):
         if name not in sys.modules:
             stub = types.ModuleType(name)
-            if name == "requests":
-                stub.Session = object
-                stub.exceptions = types.SimpleNamespace(RequestException=Exception)
+            if name == "curl_cffi":
+                # 脚本写法是 from curl_cffi import requests，需要子模块可用
+                inner = types.ModuleType("curl_cffi.requests")
+                inner.Session = object
+                inner.exceptions = types.SimpleNamespace(
+                    RequestException=Exception, ConnectionError=Exception)
+                stub.requests = inner
+                sys.modules["curl_cffi.requests"] = inner
             sys.modules[name] = stub
     try:
         spec.loader.exec_module(mod)
     except SystemExit as e:
         raise unittest.SkipTest(
-            "laowangfip_checkin 缺少 requests 之外的依赖，无法加载被测模块") from e
+            "laowangfip_checkin 缺少 curl_cffi 之外的依赖，无法加载被测模块") from e
     return mod
 
 
@@ -110,6 +115,17 @@ class TestRetryableError(unittest.TestCase):
     def test_network_and_captcha_retryable(self):
         for txt in ("ConnectionError: proxy", "read timed out", "验证码识别失败",
                     "提交后仍在验证页", "签到结果未知"):
+            self.assertTrue(m.is_retryable_error(txt), txt)
+
+    def test_curl_cffi_network_errors_retryable(self):
+        # curl_cffi 的错误文本与 requests 完全不同（无 "Max retries exceeded"），
+        # 必须能命中「网络异常」前缀，否则瞬时网络故障不会触发账号级重试
+        for txt in (
+            "登录网络异常: Failed to perform, curl: (7) Could not connect to server",
+            "签到网络异常: Failed to perform, curl: (6) Could not resolve host: laowang.vip",
+            "登录网络异常: Failed to perform, curl: (35) Recv failure: Connection was reset",
+            "登录网络异常: Failed to perform, curl: (60) SSL certificate problem",
+        ):
             self.assertTrue(m.is_retryable_error(txt), txt)
 
     def test_business_not_retryable(self):
@@ -332,16 +348,46 @@ class TestFetchSignStats(unittest.TestCase):
 
 class TestSaveCookiesToCache(unittest.TestCase):
     def test_real_session_roundtrip(self):
-        import requests
+        # 用脚本实际使用的 curl_cffi Session 验证序列化（走 cookies.jar 分支）
+        try:
+            s = m.requests.Session(impersonate="chrome")
+        except TypeError:
+            self.skipTest("curl_cffi 未安装（stub 环境）")
         with tempfile.TemporaryDirectory() as tmp:
             m.COOKIE_CACHE_DIR = Path(tmp)
-            s = requests.Session()
             s.cookies.set("sid", "abc", domain="laowang.vip", path="/")
             s.cookies.set("tok", "xyz", domain="laowang.vip", path="/")
             self.assertTrue(m.save_cookies_to_cache(s, "someone"))
             loaded = m.load_cookies_from_cache("someone")
             self.assertEqual({c["name"] for c in loaded}, {"sid", "tok"})
             self.assertNotIn("someone", m.cookie_cache_path("someone").name)
+
+
+class TestBuildSession(unittest.TestCase):
+    """build_session 必须带固定 Chrome 指纹与代理/超时配置（CF 放行的关键）。"""
+
+    def test_impersonate_proxy_and_timeout(self):
+        fake = mock.MagicMock()
+        with mock.patch.object(m.requests, "Session", return_value=fake) as session_cls:
+            s = m.build_session("http://127.0.0.1:7890", 30)
+        session_cls.assert_called_once_with(impersonate=m.HTTP_IMPERSONATE)
+        self.assertIs(s, fake)
+        fake.headers.update.assert_called_once()
+        fake.proxies.update.assert_called_once_with(
+            {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"})
+        self.assertEqual(fake._timeout, 30)
+
+    def test_no_proxy_skips_proxies(self):
+        fake = mock.MagicMock()
+        with mock.patch.object(m.requests, "Session", return_value=fake):
+            m.build_session("", 30)
+        fake.proxies.update.assert_not_called()
+
+    def test_impersonate_uses_latest_chrome_alias(self):
+        # CF 只放行较新 TLS 指纹（实测 chrome124/131 被 403，chrome/136 通过），
+        # 必须用跟随库升级的 "chrome" 别名，不能写死旧版本
+        self.assertEqual(m.HTTP_IMPERSONATE, "chrome")
+        self.assertIn("Chrome/", m.UA)
 
 
 class TestFingerprint(unittest.TestCase):
@@ -419,9 +465,9 @@ class TestParseBaseUrls(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def test_default_both_domains(self):
+    def test_default_domains(self):
         self.assertEqual(m.parse_base_urls(), list(m.DEFAULT_BASE_URLS))
-        self.assertEqual(len(m.DEFAULT_BASE_URLS), 2)   # 主域名 + 备用域名
+        self.assertEqual(len(m.DEFAULT_BASE_URLS), 4)   # 永久主域名 + 3 个轮换域名
 
     def test_multi_env_overrides(self):
         os.environ["LWFIP_BASE_URLS"] = "https://a.com, https://b.com"
@@ -488,10 +534,12 @@ class TestCookieCachePerDomain(unittest.TestCase):
             self.assertEqual(m.cookie_cache_path("user1"), m.cookie_cache_path("user1", ""))
 
     def test_per_domain_roundtrip(self):
-        import requests
+        try:
+            s = m.requests.Session(impersonate=m.HTTP_IMPERSONATE)
+        except TypeError:
+            self.skipTest("curl_cffi 未安装（stub 环境）")
         with tempfile.TemporaryDirectory() as tmp:
             m.COOKIE_CACHE_DIR = Path(tmp)
-            s = requests.Session()
             s.cookies.set("sid", "abc", domain="a.com", path="/")
             self.assertTrue(m.save_cookies_to_cache(s, "u", "https://a.com"))
             self.assertEqual(m.load_cookies_from_cache("u", "https://a.com")[0]["name"], "sid")
@@ -609,12 +657,12 @@ class TestProbeBaseUrls(unittest.TestCase):
         self.assertEqual(len(records), 2)
 
     def test_network_error_tries_next(self):
-        import requests as _rq
         candidates = ["https://dead.com", "https://good.com"]
 
         def fake_fetch(session, url, base_url, debug=False, **kw):
             if "dead.com" in url:
-                raise _rq.exceptions.ConnectionError("boom")
+                # 必须抛脚本实际捕获的异常类型（curl_cffi 的异常层级与 requests 不同）
+                raise m.requests.exceptions.ConnectionError("boom")
             return _FakeResp(_LOGIN_PAGE, url)
 
         with mock.patch.object(m, "fetch_page", side_effect=fake_fetch):
