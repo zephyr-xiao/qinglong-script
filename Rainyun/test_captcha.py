@@ -442,11 +442,18 @@ def test_classify_sign_state():
 class FakeLocator:
     """模拟 Playwright Locator 的最小接口，供被测函数使用。"""
 
-    def __init__(self, text="", children=None, count=1, raises=False):
+    def __init__(self, text="", children=None, count=1, raises=False,
+                 visible=False, wait_error=None, click_error=None):
         self._text = text
         self._children = children or {}
         self._count = count
         self._raises = raises
+        self._visible = visible
+        self._wait_error = wait_error
+        self._click_error = click_error
+        self.clicked = 0
+        self.visible_calls = 0
+        self.wait_state = None
 
     @property
     def first(self):
@@ -471,6 +478,25 @@ class FakeLocator:
         if self._raises:
             raise RuntimeError("locator dead")
         return self._text
+
+    def wait_for(self, state=None, timeout=None):
+        self.wait_state = state
+        if self._wait_error:
+            raise self._wait_error
+        return None
+
+    def is_visible(self):
+        self.visible_calls += 1
+        if self._raises:
+            raise RuntimeError("locator dead")
+        return self._visible
+
+    def click(self, timeout=None, force=False):
+        if self._click_error:
+            raise self._click_error
+        if self._raises:
+            raise RuntimeError("locator dead")
+        self.clicked += 1
 
 
 class FakePage:
@@ -553,6 +579,94 @@ def test_wait_sign_result_timeout():
     assert elapsed < 8, elapsed  # 必须在超时附近返回，不能无限轮询
 
 
+def test_solve_cap_captcha():
+    """Cap 人机验证：弹窗/组件缺失、点击成功、点击失败、超时各分支都要走对。"""
+    main = _load_main_module()
+
+    def make_page(dialog_shown=True, widget_ok=True, click_hides=True,
+                  checkbox_count=1, trigger_count=1, checkbox_click_error=None):
+        dialog = FakeLocator(count=1, visible=dialog_shown)
+        if not dialog_shown:
+            dialog._wait_error = main.PWTimeout("dialog not visible")
+        widget = FakeLocator(count=1)
+        if not widget_ok:
+            widget._wait_error = RuntimeError("widget not attached")
+        checkbox = FakeLocator(count=checkbox_count, click_error=checkbox_click_error)
+        trigger = FakeLocator(count=trigger_count)
+        page = FakePage({
+            main.CAP_DIALOG_CSS: dialog,
+            main.CAP_WIDGET_CSS: widget,
+            main.CAP_CHECKBOX_CSS: checkbox,
+            main.CAP_TRIGGER_CSS: trigger,
+        })
+        clicks = []
+
+        def fake_click(p, loc):
+            clicks.append(loc)
+            if click_hides:
+                dialog._visible = False
+
+        return page, dialog, widget, checkbox, trigger, clicks, fake_click
+
+    def run(page, fake_click, **kwargs):
+        ctx = type("Ctx", (), {"page": page})()
+        original = main.human_like_click
+        main.human_like_click = fake_click
+        try:
+            return main.solve_cap_captcha(ctx, **kwargs)
+        finally:
+            main.human_like_click = original
+
+    # 1) 弹窗根本没出现：按无 Cap 流程返回 not_shown，且不点击
+    page, dialog, _widget, checkbox, _trigger, clicks, fake_click = make_page(dialog_shown=False)
+    assert run(page, fake_click, dialog_timeout=0.2) == "not_shown"
+    assert dialog.wait_state == "visible", "等弹窗必须用 visible，不能用 attached"
+    assert not clicks and checkbox.clicked == 0
+
+    # 2) 弹窗出现但 widget 未挂载：返回 widget_missing，不能误报成「没弹窗」
+    page, _dialog, widget, _checkbox, _trigger, clicks, fake_click = make_page(widget_ok=False)
+    assert run(page, fake_click, dialog_timeout=0.2) == "widget_missing"
+    assert widget.wait_state == "attached", "等 widget 挂载必须用 attached"
+    assert not clicks
+
+    # 3) 正常路径：点 checkbox，弹窗关闭 → clicked；必须真的轮询过可见性
+    page, dialog, _widget, checkbox, _trigger, clicks, fake_click = make_page()
+    assert run(page, fake_click, dialog_timeout=0.2, solve_timeout=5) == "clicked"
+    assert clicks == [checkbox], "应优先点击 checkbox 本体"
+    assert dialog.visible_calls >= 1, "必须轮询弹窗是否关闭，不能点击后直接返回"
+
+    # 4) checkbox 取不到时回退到 trigger 容器
+    page, _dialog, _widget, _checkbox, trigger, clicks, fake_click = make_page(checkbox_count=0)
+    assert run(page, fake_click, dialog_timeout=0.2, solve_timeout=5) == "clicked"
+    assert clicks == [trigger], "checkbox 缺失时应回退点 trigger"
+
+    # 5) trigger 也取不到时回退到 widget 宿主（trigger 是 inset:0 铺满宿主的）
+    page, _dialog, widget, _checkbox, _trigger, clicks, fake_click = make_page(
+        checkbox_count=0, trigger_count=0
+    )
+    assert run(page, fake_click, dialog_timeout=0.2, solve_timeout=5) == "clicked"
+    assert clicks == [widget], "选择器全部失效时应回退点 widget 宿主"
+
+    # 6) 拟人点击与回退点击都失败 → error
+    page, _dialog, _widget, _checkbox, _trigger, _clicks, _fake = make_page(
+        checkbox_click_error=RuntimeError("not clickable")
+    )
+
+    def failing_click(p, loc):
+        raise RuntimeError("human click failed")
+
+    assert run(page, failing_click, dialog_timeout=0.2, solve_timeout=5) == "error"
+
+    # 7) 点击后弹窗一直不关：在 solve_timeout 附近返回 timeout，不能死循环
+    page, dialog, _widget, _checkbox, _trigger, clicks, fake_click = make_page(click_hides=False)
+    started = time.time()
+    assert run(page, fake_click, dialog_timeout=0.2, solve_timeout=1) == "timeout"
+    elapsed = time.time() - started
+    assert clicks
+    assert 0.5 <= elapsed < 5, elapsed
+    assert dialog.visible_calls >= 1
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="captcha-test-") as tmp:
         test_assignment()
@@ -587,6 +701,8 @@ def main():
         print("find reward button: ok")
         test_wait_sign_result_timeout()
         print("wait sign result timeout: ok")
+        test_solve_cap_captcha()
+        print("solve cap captcha: ok")
     print("ALL_TESTS_PASSED")
 
 

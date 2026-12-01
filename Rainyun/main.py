@@ -167,6 +167,14 @@ SIGN_REWARD_DEFAULT = "500 积分"
 # 签到提交接口路径片段：命中即记录请求与响应，用于定位「点击了但没生效」的真因
 SIGN_API_HINT = "/user/reward/tasks"
 
+# Cap 人机验证弹窗：点奖励按钮后由前端动态挂载（BModal），必须再点一次
+# widget 里的复选框才会跑 PoW + 行为采集，拿到 token 后才提交签到接口。
+# cap-widget 是 open shadow DOM 自定义元素，Playwright 的 CSS 选择器可穿透。
+CAP_DIALOG_CSS = ".cap-captcha-dialog"            # 弹窗根元素（BModal dialog-class）
+CAP_WIDGET_CSS = "cap-widget"                     # 验证组件宿主
+CAP_CHECKBOX_CSS = "cap-widget .checkbox"         # 复选框（真人点击目标）
+CAP_TRIGGER_CSS = "cap-widget .captcha-trigger"   # 覆盖整块的 role=button，作回退目标
+
 
 def inject_api_recorder(page):
     """在当前页面注入 fetch/XHR 钩子，把签到提交接口的状态码与响应体记到 window.__signApiLog。
@@ -262,9 +270,6 @@ def human_like_click(page, locator) -> None:
     browser_layer.human_like_click(page, locator)
 
 
-def _log_browser_console(ctx: RuntimeContext) -> None:
-    """打印已收集的浏览器控制台日志，用于暴露 Cap 人机验证被拒的真实原因。"""
-    logs = getattr(ctx, "console_logs", None) or []
 def _log_browser_console(ctx: RuntimeContext) -> None:
     """打印已收集的浏览器控制台日志，用于暴露 Cap 人机验证被拒的真实原因。"""
     logs = getattr(ctx, "console_logs", None) or []
@@ -632,6 +637,116 @@ def find_reward_button(ctx: RuntimeContext, reward_name: str):
     return None
 
 
+def read_cap_state(ctx: RuntimeContext) -> tuple:
+    """读取 cap-widget shadow root 里的状态与文案，用于失败诊断。
+
+    Cap 组件把 DOM 全部封装在 open shadow root 里，常规选择器读不到；
+    这里用 evaluate 直接取。组件已被销毁（弹窗关闭）时返回空串。
+    """
+    try:
+        result = ctx.page.evaluate(
+            """() => {
+              const w = document.querySelector('cap-widget');
+              if (!w || !w.shadowRoot) return ["", ""];
+              const c = w.shadowRoot.querySelector('.captcha');
+              const l = w.shadowRoot.querySelector('.label');
+              return [
+                c ? (c.getAttribute('data-state') || '') : '',
+                l ? (l.textContent || '').trim() : ''
+              ];
+            }"""
+        )
+        if isinstance(result, (list, tuple)) and len(result) == 2:
+            return str(result[0] or ""), str(result[1] or "")
+    except Exception:
+        pass
+    return "", ""
+
+
+def solve_cap_captcha(ctx: RuntimeContext, dialog_timeout: float = 20.0,
+                      solve_timeout: float = 45.0) -> str:
+    """点击「人机验证」弹窗里的复选框，触发 Cap 求解。
+
+    雨云点击奖励按钮后不会直接提交：前端 submitTask(required=True) 先挂载
+    CapCaptchaDialog，必须再点一次 widget 复选框才会跑 PoW + 行为采集，
+    拿到 token 后才带 cap_token 提交签到接口。不点它，签到请求永远不会发出，
+    日志表现为「未捕获到签到提交请求」。
+
+    点击必须是真实鼠标事件（CDP 输入）：Cap 的行为采集会校验 isTrusted，
+    JS 合成 click 会被判为自动化。因此复用 human_like_click 的带轨迹点击。
+
+    dialog_timeout 只覆盖「等弹窗出现」，不含 widget 等待（固定 10 秒）与求解。
+
+    返回：
+      "clicked"        —— 已点击且弹窗关闭（Cap 已出结果，是否提交看后续接口）
+      "not_shown"      —— 没等到弹窗（雨云取消 Cap 或页面改版），调用方按原流程继续
+      "widget_missing" —— 弹窗出现但 cap-widget 未挂载（组件 chunk 加载失败）
+      "error"          —— 复选框点击失败（元素不可交互）
+      "timeout"        —— 点击后弹窗一直没关（Cap 求解卡住）
+    """
+    page = ctx.page
+    try:
+        page.locator(CAP_DIALOG_CSS).first.wait_for(
+            state="visible", timeout=int(dialog_timeout * 1000)
+        )
+    except Exception:
+        return "not_shown"
+
+    # widget 由异步 chunk 动态挂载，等 attached 后再留 0.5 秒完成首渲染：
+    # connectedCallback 里才移除 disabled 属性，早于点会落空
+    try:
+        page.locator(CAP_WIDGET_CSS).first.wait_for(state="attached", timeout=10000)
+    except Exception:
+        return "widget_missing"
+    time.sleep(0.5)
+
+    # 优先点 25px 的复选框本体（贴近真人操作）；穿透 shadow DOM 失败时依次
+    # 退到 trigger 容器和 widget 宿主——trigger 是 inset:0 铺满宿主的，点宿主
+    # 中心同样落在 trigger 上
+    target = page.locator(CAP_CHECKBOX_CSS).first
+    try:
+        if target.count() == 0:
+            target = page.locator(CAP_TRIGGER_CSS).first
+        if target.count() == 0:
+            target = page.locator(CAP_WIDGET_CSS).first
+    except Exception:
+        target = page.locator(CAP_WIDGET_CSS).first
+
+    logger.info("🖱️  点击人机验证复选框（触发 Cap PoW + 行为采集）")
+    try:
+        human_like_click(page, target)
+    except Exception as e:
+        logger.warning(f"⚠️  拟人点击 Cap 复选框失败({e})，回退普通点击")
+        try:
+            target.click(timeout=5000)
+        except Exception as e2:
+            logger.error(f"❌ Cap 复选框点击失败: {e2}")
+            return "error"
+
+    # solve 成功 800ms 后自动关闭弹窗，error 则立即关闭：弹窗消失只代表 Cap
+    # 出了结果，是否真的提交由后续接口判定。轮询间隔放到 1.5 秒，减少对
+    # Cap instrumentation 采集（前端 20 秒硬超时）的干扰。
+    deadline = time.time() + solve_timeout
+    last_state = ""
+    while time.time() < deadline:
+        try:
+            state, _label = read_cap_state(ctx)
+            if state:
+                last_state = state
+            if not page.locator(CAP_DIALOG_CSS).first.is_visible():
+                logger.info(
+                    f"📌 Cap 弹窗已关闭（最后 data-state={last_state or '未知'}），等待前端提交"
+                )
+                return "clicked"
+        except Exception:
+            pass
+        time.sleep(1.5)
+
+    state, label = read_cap_state(ctx)
+    logger.error(f"❌ Cap 人机验证超时未关闭（data-state={state or '未知'}, 文案={label or '无'}）")
+    return "timeout"
+
+
 def wait_sign_result(ctx: RuntimeContext, result: AccountResult, timeout: float = 90.0,
                      quiet_seconds: float = 25.0) -> bool:
     """轮询签到结果，任一条件命中即判定成功。timeout 是包含静默期在内的总时长。
@@ -774,7 +889,7 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
             )
             logger.info(
                 f"🖱️  点击奖励按钮"
-                f"（第 {attempt}/{max_attempts} 次，提交时页面会自动完成人机验证）"
+                f"（第 {attempt}/{max_attempts} 次，点击后由 Cap 组件完成人机验证）"
             )
             try:
                 human_like_click(ctx.page, reward_btn)
@@ -785,8 +900,21 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
                 except Exception:
                     reward_btn.click(force=True, timeout=10000)
 
-            logger.info("⏳ 等待签到结果（含 25 秒静默期，总计最长 90 秒）...")
-            if wait_sign_result(ctx, result, timeout=90):
+            # 点奖励后前端先弹「人机验证」弹窗，必须再点一次复选框才会提交签到
+            cap_state = solve_cap_captcha(ctx)
+            if cap_state == "not_shown":
+                logger.warning("⚠️  未出现人机验证弹窗，按无 Cap 流程继续")
+            elif cap_state == "widget_missing":
+                logger.warning("⚠️  Cap 组件未加载（弹窗出现但 widget 缺失），仍等待签到结果")
+            elif cap_state == "error":
+                logger.warning("⚠️  Cap 复选框点击失败，仍等待签到结果")
+            elif cap_state == "timeout":
+                logger.warning("⚠️  Cap 人机验证超时未完成，仍等待签到结果")
+            # Cap 已跑完时静默期只需覆盖提交请求的往返；没点到则保留原静默期
+            quiet = 5 if cap_state == "clicked" else 25
+
+            logger.info(f"⏳ 等待签到结果（静默 {quiet} 秒，总计最长 90 秒）...")
+            if wait_sign_result(ctx, result, timeout=90, quiet_seconds=quiet):
                 logger.info("✅ 签到奖励领取成功")
                 return True
 
