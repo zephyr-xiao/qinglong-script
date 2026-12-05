@@ -3,6 +3,7 @@
 运行环境需要 cv2/numpy（青龙容器内已具备）：
     python3 test_captcha.py
 """
+import json
 import os
 import sys
 import tempfile
@@ -579,6 +580,98 @@ def test_wait_sign_result_timeout():
     assert elapsed < 8, elapsed  # 必须在超时附近返回，不能无限轮询
 
 
+def test_try_restore_session():
+    """Cookie 缓存探测：必须以签到卡片出现为有效判据，不能被 SPA 延迟跳转骗过。"""
+    main = _load_main_module()
+    from account_parser import Account
+
+    class ProbeLocator:
+        def __init__(self, page):
+            self._page = page
+
+        def count(self):
+            index = self._page.polls
+            self._page.polls += 1
+            if self._page.card_after is None:
+                return 0
+            return 1 if index >= self._page.card_after else 0
+
+    class ProbePage:
+        def __init__(self, urls, card_after=None):
+            self._urls = urls
+            self.card_after = card_after
+            self.polls = 0
+
+        def goto(self, *args, **kwargs):
+            return None
+
+        @property
+        def url(self):
+            return self._urls[min(self.polls, len(self._urls) - 1)]
+
+        def locator(self, selector):
+            return ProbeLocator(self)
+
+    class ProbeContext:
+        def add_cookies(self, cookies):
+            return None
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 1000.0
+
+        def time(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    account = Account("test-user", "test-pass")
+    original_path = main.cookie_cache_path
+    original_time = main.time
+    try:
+        with tempfile.TemporaryDirectory(prefix="rainyun-session-") as tmp:
+            cache_path = os.path.join(tmp, "rainyun_test.json")
+
+            def write_cache():
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    json.dump({"cookies": [{
+                        "name": "rain-session",
+                        "value": "fake",
+                        "domain": ".rainyun.com",
+                        "path": "/",
+                        "expires": 9999999999,
+                    }]}, f)
+
+            def probe(urls, card_after=None):
+                main.time = FakeClock()
+                ctx = types.SimpleNamespace(
+                    page=ProbePage(urls, card_after=card_after),
+                    context=ProbeContext(),
+                )
+                return main.try_restore_session(ctx, account)
+
+            main.cookie_cache_path = lambda username: cache_path
+
+            # 延迟跳登录页：判失效并删除缓存
+            write_cache()
+            assert probe([main.EARN_URL] * 3 + [main.LOGIN_URL]) is False
+            assert not os.path.exists(cache_path), "失效缓存应被删除"
+
+            # 签到卡片渲染：判有效且保留缓存
+            write_cache()
+            assert probe([main.EARN_URL], card_after=2) is True
+            assert os.path.exists(cache_path), "有效缓存不应被删除"
+
+            # 既不跳登录也不出卡片：超时判失效并删除缓存
+            write_cache()
+            assert probe([main.EARN_URL]) is False
+            assert not os.path.exists(cache_path), "探测超时的缓存应被删除"
+    finally:
+        main.cookie_cache_path = original_path
+        main.time = original_time
+
+
 def test_solve_cap_captcha():
     """Cap 人机验证：弹窗/组件缺失、点击成功、点击失败、超时各分支都要走对。"""
     main = _load_main_module()
@@ -695,6 +788,8 @@ def main():
         print("debug dump/prune: ok")
         test_classify_sign_state()
         print("classify sign state: ok")
+        test_try_restore_session()
+        print("try restore session: ok")
         test_chromium_version_pick()
         print("chromium version pick: ok")
         test_find_reward_button()

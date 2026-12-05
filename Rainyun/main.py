@@ -78,6 +78,7 @@ class AccountResult:
     auto_renew_enabled: bool = False
     renew_summary: str = ""
     error_msg: str = ""
+    auth_expired: bool = False   # 签到页被踢回登录页：用于触发一次完整重登
     
     def is_success(self) -> bool:
         """是否成功"""
@@ -142,6 +143,10 @@ def init_logger():
 LOGIN_URL = "https://app.rainyun.com/auth/login"
 EARN_URL = "https://app.rainyun.com/account/reward/earn"
 COOKIE_DIR_NAME = "cookies"   # Cookie 缓存目录（脚本同目录下，青龙数据卷持久化）
+
+# Cookie 探测上限：雨云是 SPA，登录态失效时先渲染页面骨架、随后才由前端
+# 路由跳回 /auth/login，固定 sleep 容易在跳转前误判为有效。
+SESSION_PROBE_TIMEOUT = 15
 
 # 赚取积分页顶部「积分」卡片的数值
 POINTS_XPATH = '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3'
@@ -416,7 +421,12 @@ def _drop_cookie_cache(username: str) -> None:
 
 
 def try_restore_session(ctx: RuntimeContext, account: Account) -> bool:
-    """尝试用缓存的 Cookie 恢复登录态。命中且有效返回 True；失效/异常删缓存返回 False。"""
+    """尝试用缓存的 Cookie 恢复登录态。命中且有效返回 True；失效/异常删缓存返回 False。
+
+    有效性的判据不是 URL 没跳转，而是签到卡片真的渲染出来：
+    雨云 SPA 在登录态失效时会先显示页面骨架，几秒后才由前端路由跳回
+    /auth/login，只 sleep 固定秒数会在跳转前误判为已登录。
+    """
     if not os.path.exists(cookie_cache_path(account.username)):
         return False
     try:
@@ -425,17 +435,30 @@ def try_restore_session(ctx: RuntimeContext, account: Account) -> bool:
             # 全部过期或注入失败：清掉坏缓存，避免每次运行都白试一遍
             _drop_cookie_cache(account.username)
             return False
-        # 雨云为 SPA：登录失效时访问内部页会 302 回 /auth/ 下的登录或校验页
         ctx.page.goto(EARN_URL, wait_until="domcontentloaded", timeout=45000)
-        time.sleep(4)
-        url = ctx.page.url
-        logger.info(f"   缓存 Cookie 探测 URL: {url}")
-        if is_auth_url(url):
-            logger.warning("🍪 缓存 Cookie 已失效，回退完整登录")
-            _drop_cookie_cache(account.username)
-            return False
-        logger.info("🍪 缓存 Cookie 有效，直接复用登录态")
-        return True
+
+        deadline = time.time() + SESSION_PROBE_TIMEOUT
+        while time.time() < deadline:
+            url = ctx.page.url
+            if is_auth_url(url):
+                logger.warning(f"🍪 缓存 Cookie 已失效（{url}），回退完整登录")
+                _drop_cookie_cache(account.username)
+                return False
+            try:
+                # count 不等待，能在轮询里当“是否已渲染”的即时判据
+                if ctx.page.locator(SIGN_CARD_XPATH).count() > 0:
+                    logger.info(f"🍪 缓存 Cookie 有效，直接复用登录态（探测 URL: {url}）")
+                    return True
+            except Exception:
+                # 页面跳转中可能短暂拿不到 locator，继续轮询即可
+                pass
+            time.sleep(0.5)
+
+        logger.warning(
+            f"🍪 缓存 Cookie 探测超时（{SESSION_PROBE_TIMEOUT}s 内未见签到卡片），回退完整登录"
+        )
+        _drop_cookie_cache(account.username)
+        return False
     except Exception as e:
         logger.warning(f"⚠️ 缓存 Cookie 校验异常({e})，回退完整登录")
         _drop_cookie_cache(account.username)
@@ -820,6 +843,12 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
         logger.info(f"   当前页面URL: {ctx.page.url}")
         logger.info(f"   当前页面标题: {ctx.page.title()}")
 
+        # 缓存探测误判或会话中途失效时，这里会直接落在登录页：
+        # 明确标记出来交给上层重登，不要误报成“页面改版”
+        if is_auth_url(ctx.page.url):
+            result.auth_expired = True
+            return fail("登录态已失效（被重定向到登录页）")
+
         # 签到前积分：API 未提供（未配置 Key 或取数失败）时用页面值兜底，
         # 通知里才能算出「本次获得」，同时作为签到成功的兜底证据
         if result.points_before == 0:
@@ -835,6 +864,11 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
         try:
             card = find_sign_card(ctx)
         except PWTimeout:
+            # SPA 延迟跳转可能发生在进入签到页之后：等卡片超时后再确认一次，
+            # 是登录态问题就交给上层重登，不要误报成页面改版
+            if is_auth_url(ctx.page.url):
+                result.auth_expired = True
+                return fail("登录态已失效（被重定向到登录页）")
             return fail("未找到每日签到卡片（页面结构可能再次改版）")
 
         card_text = card.inner_text(timeout=5000).strip()
@@ -927,6 +961,9 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
                 try:
                     ctx.page.goto(EARN_URL, wait_until="domcontentloaded", timeout=45000)
                     inject_api_recorder(ctx.page)
+                    if is_auth_url(ctx.page.url):
+                        result.auth_expired = True
+                        return fail("登录态已失效（被重定向到登录页）")
                     ctx.page.wait_for_timeout(3000)
                     card = find_sign_card(ctx)
                     if classify_sign_state(badge_text=card.inner_text(timeout=5000)) == SIGN_STATE_DONE:
@@ -950,6 +987,8 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
                     logger.warning(f"⚠️  重试准备失败: {e}")
                     break
 
+        if result.auth_expired:
+            return False
         return fail("未能确认签到结果（人机验证超时或提交失败）")
 
     except Exception as e:
@@ -1068,6 +1107,21 @@ def sign_in_rainyun(account: Account, config: dict) -> AccountResult:
         
         # 执行签到
         result.sign_in_success = do_sign_in(ctx, result)
+
+        # 缓存探测可能被 SPA 的延迟跳转骗过，或会话中途失效：
+        # 签到页若把会话踢回登录页，清理缓存后完整登录一次再重试签到
+        if not result.sign_in_success and result.auth_expired and cookie_ok:
+            logger.warning("🔁 签到页要求重新登录，清理 Cookie 缓存后完整登录并重试一次")
+            _drop_cookie_cache(account.username)
+            result.auth_expired = False
+            result.error_msg = ""
+            if do_login(ctx, account.username, account.password):
+                save_cookies(ctx, account.username)
+                result.sign_in_success = do_sign_in(ctx, result)
+            else:
+                result.login_success = False
+                result.error_msg = "登录态失效后重新登录失败"
+
         if not result.sign_in_success:
             # do_sign_in 已写入具体失败原因，这里只在缺失时兜底，不覆盖
             result.error_msg = result.error_msg or "签到失败"

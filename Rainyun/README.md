@@ -86,7 +86,7 @@ RAINYUN_ACCOUNT=[["user1@example.com","pwd1","true","key1"],["user2@example.com"
 | `renew_threshold_days` | `3` | 剩余天数 ≤ 此值时触发续费 |
 | `min_points_reserve` | `5000` | 续费后余额需 ≥ 此值 |
 | `points_to_cny_rate` | `2000` | 积分兑换比率（2000 分 = 1 元） |
-| `cookie_cache` | `true` | 会话 Cookie 落盘复用（`cookies/rainyun_{hash}.json`），命中则跳过登录 |
+| `cookie_cache` | `true` | 会话 Cookie 落盘复用（`cookies/rainyun_{hash}.json`），命中则跳过登录；缓存过期或探测超时会自动回退完整登录 |
 | `chrome_binary_path` | 空 | 浏览器路径；留空自动探测 Playwright 自带 Chromium → 系统 Chrome |
 | `use_xvfb` | `true` | 用 Xvfb 虚拟显示跑有头浏览器。**必须保持 true**，无头会被 Cap 判为自动化 |
 | `limit_cpu_cores` | `true` | 伪装 `hardwareConcurrency=2`，减少 Cap 的并行 PoW worker，给 instrumentation 采集留 CPU |
@@ -134,7 +134,8 @@ which Xvfb && ls /ql/data/.cache/ms-playwright/
 - **验证码识别率低** → 先看 `captcha_debug/<时间戳>/annotated.jpg` 与 `meta.json`，区分「检测框没找到图标」还是「匹配分数偏低」；可降低 `similarity_threshold`（如 0.3）或设 `captcha_retry_limit: -1`。注意这套点选验证码只用于**登录**，签到用的是 Cap PoW。
 - **签到失败且日志出现 `instr_timeout` / `Instrumentation timed out`** → Cap 的浏览器行为采集有前端硬编码 20 秒超时。常见原因：① 开了 `use_stealth_js`（原型链改写触发原生校验）② 容器 CPU 太紧张。脚本已内置自动重试一次。
 - **日志出现 `未捕获到签到提交请求`** → 先看前面有没有 `🖱️ 点击人机验证复选框`。没有的话是「人机验证」弹窗没被点中（选择器失效或弹窗未渲染）；有的话看 `📌/❌ Cap ...` 那行的 `data-state` 与文案判断 Cap 是超时还是被拒。
-- **签到报「未找到每日签到卡片」或「未找到奖励 500 积分」** → 雨云前端再次改版，页面选择器需要更新（`main.py` 顶部 `SIGN_*` 常量）。
+- **签到报「未找到每日签到卡片」或「未找到奖励 500 积分」** → 雨云前端再次改版，页面选择器需要更新（`main.py` 顶部 `SIGN_*` 常量）。若日志里同时出现「登录态已失效（被重定向到登录页）」，则是缓存会话过期，脚本会自动完整登录并重试一次。
+- **Cookie 缓存过期** → 雨云会话有效期约 7 天。脚本以签到卡片是否渲染判断缓存是否有效；过期或被服务端踢下线时，会自动清缓存、用账号密码完整登录并重试签到，无需手工删除 `cookies/`。
 - **积分充足但续费失败** → 检查续费后余额是否 ≥ `min_points_reserve`、API Key 是否有效、服务器是否已到期。签到每天约 500 积分，7 天续费约需 2258 积分，注意留足余额。
 - **浏览器起不来 / `Missing X server`** → 容器缺 `Xvfb`（`apt install -y xvfb`），或 Playwright 的 Chromium 未装到持久目录（`PLAYWRIGHT_BROWSERS_PATH=/ql/data/.cache/ms-playwright playwright install chromium`）。
 - **通知没收到** → 检查青龙 `config.sh` 中变量名（区分大小写）与 Key 是否有效，改完重启容器。
