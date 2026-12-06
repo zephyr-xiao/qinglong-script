@@ -148,6 +148,17 @@ COOKIE_DIR_NAME = "cookies"   # Cookie 缓存目录（脚本同目录下，青�
 # 路由跳回 /auth/login，固定 sleep 容易在跳转前误判为有效。
 SESSION_PROBE_TIMEOUT = 15
 
+# 带有效会话访问签到页时，SPA 会先瞬时落 /auth/login 再跳到 /dashboard，
+# 所以 /auth/ 必须连续停留超过宽限期才算真失效，不能看到就判死。
+AUTH_FAIL_GRACE = 6.0
+
+# 非鉴权页（如 /dashboard）稳定该秒数且应用骨架已渲染，同样视为会话有效：
+# SPA 落地页不一定是签到页，签到卡片只在 /account/reward/earn 上。
+SESSION_SETTLE_SECONDS = 3.0
+
+# 已登录应用的导航栏骨架（登录页没有），用于辅助判断会话是否有效
+APP_SHELL_XPATH = '//*[@id="app"]/div[1]/nav'
+
 # 赚取积分页顶部「积分」卡片的数值
 POINTS_XPATH = '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3'
 
@@ -421,11 +432,15 @@ def _drop_cookie_cache(username: str) -> None:
 
 
 def try_restore_session(ctx: RuntimeContext, account: Account) -> bool:
-    """尝试用缓存的 Cookie 恢复登录态。命中且有效返回 True；失效/异常删缓存返回 False。
+    """尝试用缓存的 Cookie 恢复登录态。命中且有效返回 True，否则返回 False。
 
-    有效性的判据不是 URL 没跳转，而是签到卡片真的渲染出来：
-    雨云 SPA 在登录态失效时会先显示页面骨架，几秒后才由前端路由跳回
-    /auth/login，只 sleep 固定秒数会在跳转前误判为已登录。
+    本函数只是「跳过登录表单」的优化项，不是判官：
+    - 冷启动时 SPA 带有效会话也会在 /auth/login 停留数秒才跳 /dashboard，
+      探测超时/误判很常见，因此失败时保留缓存，交给 do_login 的跳转检查兜底
+      （会话仍有效则直接复用，真失效则表单登录后用新 Cookie 覆盖）；
+    - 缓存只在确定不可用时删除（全部过期或注入失败）。
+    有效性判据：签到卡片渲染 → 有效；非鉴权页稳定 SESSION_SETTLE_SECONDS
+    且应用骨架渲染 → 有效；/auth/ 连续停留超过 AUTH_FAIL_GRACE → 提前放弃探测。
     """
     if not os.path.exists(cookie_cache_path(account.username)):
         return False
@@ -438,30 +453,56 @@ def try_restore_session(ctx: RuntimeContext, account: Account) -> bool:
         ctx.page.goto(EARN_URL, wait_until="domcontentloaded", timeout=45000)
 
         deadline = time.time() + SESSION_PROBE_TIMEOUT
+        last_url = None
+        auth_since = None
+        settle_since = None
         while time.time() < deadline:
             url = ctx.page.url
+            # URL 一变就重算计时：宽限期与稳定期都要求“连续”
+            if url != last_url:
+                last_url = url
+                auth_since = None
+                settle_since = None
+
             if is_auth_url(url):
-                logger.warning(f"🍪 缓存 Cookie 已失效（{url}），回退完整登录")
-                _drop_cookie_cache(account.username)
-                return False
-            try:
-                # count 不等待，能在轮询里当“是否已渲染”的即时判据
-                if ctx.page.locator(SIGN_CARD_XPATH).count() > 0:
-                    logger.info(f"🍪 缓存 Cookie 有效，直接复用登录态（探测 URL: {url}）")
-                    return True
-            except Exception:
-                # 页面跳转中可能短暂拿不到 locator，继续轮询即可
-                pass
+                if auth_since is None:
+                    auth_since = time.time()
+                elif time.time() - auth_since >= AUTH_FAIL_GRACE:
+                    # 登录页上不会出现签到卡片，继续探测没有意义；
+                    # 但会话可能仍有效（SPA 稍后会跳 dashboard），不能删缓存
+                    logger.warning(
+                        f"🍪 未能确认缓存 Cookie 登录态（{url} 连续停留 "
+                        f"{AUTH_FAIL_GRACE:.0f}s），回退完整登录（保留缓存）"
+                    )
+                    return False
+            else:
+                try:
+                    # count 不等待，能在轮询里当“是否已渲染”的即时判据
+                    if ctx.page.locator(SIGN_CARD_XPATH).count() > 0:
+                        logger.info(f"🍪 缓存 Cookie 有效，直接复用登录态（探测 URL: {url}）")
+                        return True
+                    if settle_since is None:
+                        settle_since = time.time()
+                    elif (
+                        time.time() - settle_since >= SESSION_SETTLE_SECONDS
+                        and ctx.page.locator(APP_SHELL_XPATH).count() > 0
+                    ):
+                        # 落地页不是签到页但应用骨架已渲染，说明 SPA 认可了会话；
+                        # 后续 do_sign_in 会自行导航到签到页
+                        logger.info(f"🍪 缓存 Cookie 有效，直接复用登录态（落地页: {url}）")
+                        return True
+                except Exception:
+                    # 页面跳转中可能短暂拿不到 locator，继续轮询即可
+                    settle_since = None
             time.sleep(0.5)
 
         logger.warning(
-            f"🍪 缓存 Cookie 探测超时（{SESSION_PROBE_TIMEOUT}s 内未见签到卡片），回退完整登录"
+            f"🍪 缓存 Cookie 探测超时（{SESSION_PROBE_TIMEOUT}s 内未见签到卡片"
+            f"或已登录页面），回退完整登录（保留缓存）"
         )
-        _drop_cookie_cache(account.username)
         return False
     except Exception as e:
-        logger.warning(f"⚠️ 缓存 Cookie 校验异常({e})，回退完整登录")
-        _drop_cookie_cache(account.username)
+        logger.warning(f"⚠️ 缓存 Cookie 校验异常({e})，回退完整登录（保留缓存）")
         return False
 
 
@@ -476,12 +517,25 @@ def do_login(ctx: RuntimeContext, username: str, password: str) -> bool:
         logger.info(f"   当前页面标题: {ctx.page.title()}")
         logger.info(f"   当前页面URL: {ctx.page.url}")
 
+        # 会话仍有效时，雨云会把 /auth/login 重定向到默认落地页，登录表单
+        # 永远不会出现；此时直接复用会话，避免把「已登录」误判成「加载超时」
+        if not is_auth_url(ctx.page.url):
+            logger.info(f"✅ 登录页已跳转（{ctx.page.url}），复用现有会话")
+            return True
+
         logger.info("⏳ 等待登录表单元素加载...")
         timeout_ms = int(ctx.config.get("timeout", 20)) * 1000
         username_elem = ctx.page.locator('[name="login-field"]')
         password_elem = ctx.page.locator('[name="login-password"]')
         login_btn = ctx.page.locator("button[type='submit']")
-        username_elem.wait_for(state="visible", timeout=timeout_ms)
+        try:
+            username_elem.wait_for(state="visible", timeout=timeout_ms)
+        except PWTimeout:
+            # 前端路由可能在等表单期间才完成重定向：会话有效就复用，不要误报超时
+            if not is_auth_url(ctx.page.url):
+                logger.info(f"✅ 登录页已跳转（{ctx.page.url}），复用现有会话")
+                return True
+            raise
         password_elem.wait_for(state="visible", timeout=timeout_ms)
         login_btn.wait_for(state="visible", timeout=timeout_ms)
 

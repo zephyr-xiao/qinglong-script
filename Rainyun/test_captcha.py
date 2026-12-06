@@ -581,36 +581,48 @@ def test_wait_sign_result_timeout():
 
 
 def test_try_restore_session():
-    """Cookie 缓存探测：必须以签到卡片出现为有效判据，不能被 SPA 延迟跳转骗过。"""
+    """Cookie 缓存探测：既不能被 SPA 瞬时跳登录页骗过，也不能放过真失效。"""
     main = _load_main_module()
     from account_parser import Account
 
+    dashboard_url = "https://app.rainyun.com/dashboard"
+
     class ProbeLocator:
-        def __init__(self, page):
+        def __init__(self, page, selector):
             self._page = page
+            self._selector = selector
 
         def count(self):
-            index = self._page.polls
-            self._page.polls += 1
-            if self._page.card_after is None:
-                return 0
-            return 1 if index >= self._page.card_after else 0
+            page = self._page
+            if self._selector == main.SIGN_CARD_XPATH:
+                index = page.card_polls
+                page.card_polls += 1
+                if page.card_after is None:
+                    return 0
+                return 1 if index >= page.card_after else 0
+            if self._selector == main.APP_SHELL_XPATH:
+                return 1 if page.shell else 0
+            return 0
 
     class ProbePage:
-        def __init__(self, urls, card_after=None):
+        def __init__(self, urls, card_after=None, shell=False):
             self._urls = urls
             self.card_after = card_after
-            self.polls = 0
+            self.shell = shell
+            self.card_polls = 0
+            self.ticks = 0
 
         def goto(self, *args, **kwargs):
             return None
 
         @property
         def url(self):
-            return self._urls[min(self.polls, len(self._urls) - 1)]
+            value = self._urls[min(self.ticks, len(self._urls) - 1)]
+            self.ticks += 1
+            return value
 
         def locator(self, selector):
-            return ProbeLocator(self)
+            return ProbeLocator(self, selector)
 
     class ProbeContext:
         def add_cookies(self, cookies):
@@ -643,33 +655,111 @@ def test_try_restore_session():
                         "expires": 9999999999,
                     }]}, f)
 
-            def probe(urls, card_after=None):
+            def probe(urls, card_after=None, shell=False):
                 main.time = FakeClock()
                 ctx = types.SimpleNamespace(
-                    page=ProbePage(urls, card_after=card_after),
+                    page=ProbePage(urls, card_after=card_after, shell=shell),
                     context=ProbeContext(),
                 )
                 return main.try_restore_session(ctx, account)
 
             main.cookie_cache_path = lambda username: cache_path
 
-            # 延迟跳登录页：判失效并删除缓存
+            # 事故复现：有效会话被 SPA 瞬时带到 /auth/login，随后落到 dashboard。
+            # 必须判有效，且不能删掉有效缓存。
             write_cache()
-            assert probe([main.EARN_URL] * 3 + [main.LOGIN_URL]) is False
-            assert not os.path.exists(cache_path), "失效缓存应被删除"
+            assert probe(
+                [main.EARN_URL, main.LOGIN_URL, main.LOGIN_URL, dashboard_url],
+                shell=True,
+            ) is True
+            assert os.path.exists(cache_path), "瞬时跳登录页不应删除有效缓存"
+
+            # 真失效：连续停留在登录页超过宽限期 -> 放弃探测，但保留缓存
+            write_cache()
+            assert probe([main.LOGIN_URL]) is False
+            assert os.path.exists(cache_path), "探测失败不应删除缓存（会话可能仍有效）"
 
             # 签到卡片渲染：判有效且保留缓存
             write_cache()
             assert probe([main.EARN_URL], card_after=2) is True
             assert os.path.exists(cache_path), "有效缓存不应被删除"
 
-            # 既不跳登录也不出卡片：超时判失效并删除缓存
+            # 既不跳登录也不出卡片/骨架：超时同样保留缓存
             write_cache()
             assert probe([main.EARN_URL]) is False
-            assert not os.path.exists(cache_path), "探测超时的缓存应被删除"
+            assert os.path.exists(cache_path), "探测超时不应删除缓存"
+
+            # 缓存里的 Cookie 全部过期：确定不可用，删除文件
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({"cookies": [{
+                    "name": "rain-session",
+                    "value": "fake",
+                    "domain": ".rainyun.com",
+                    "path": "/",
+                    "expires": 1,
+                }]}, f)
+            assert probe([main.EARN_URL]) is False
+            assert not os.path.exists(cache_path), "全部过期的缓存应被删除"
     finally:
         main.cookie_cache_path = original_path
         main.time = original_time
+
+
+def test_do_login_already_logged_in():
+    """登录页被重定向到落地页说明会话仍有效：必须直接成功，不能再等登录表单。"""
+    main = _load_main_module()
+    dashboard_url = "https://app.rainyun.com/dashboard"
+
+    class NoFormLocator:
+        def wait_for(self, *args, **kwargs):
+            raise AssertionError("已登录时不应等待登录表单")
+
+        def fill(self, *args, **kwargs):
+            raise AssertionError("已登录时不应填写登录表单")
+
+        def click(self, *args, **kwargs):
+            raise AssertionError("已登录时不应点击登录按钮")
+
+    class RedirectedPage:
+        def __init__(self):
+            self._url = main.LOGIN_URL
+
+        def goto(self, *args, **kwargs):
+            # 雨云行为：会话有效时 /auth/login 会跳到默认落地页
+            self._url = dashboard_url
+
+        @property
+        def url(self):
+            return self._url
+
+        def title(self):
+            return "总览 | 雨云"
+
+        def locator(self, selector):
+            return NoFormLocator()
+
+    # 场景 1：goto 返回时已完成跳转，直接短路
+    ctx = types.SimpleNamespace(page=RedirectedPage(), config={"timeout": 20})
+    assert main.do_login(ctx, "test-user", "test-pass") is True
+
+    # 场景 2：goto 返回时仍在登录页，等表单超时时才完成跳转，也要判成功
+    class SlowRedirectLocator:
+        def __init__(self, page):
+            self._page = page
+
+        def wait_for(self, *args, **kwargs):
+            self._page._url = dashboard_url
+            raise main.PWTimeout("timeout")
+
+    class SlowRedirectPage(RedirectedPage):
+        def goto(self, *args, **kwargs):
+            return None
+
+        def locator(self, selector):
+            return SlowRedirectLocator(self)
+
+    ctx = types.SimpleNamespace(page=SlowRedirectPage(), config={"timeout": 20})
+    assert main.do_login(ctx, "test-user", "test-pass") is True
 
 
 def test_solve_cap_captcha():
@@ -790,6 +880,8 @@ def main():
         print("classify sign state: ok")
         test_try_restore_session()
         print("try restore session: ok")
+        test_do_login_already_logged_in()
+        print("do login already logged in: ok")
         test_chromium_version_pick()
         print("chromium version pick: ok")
         test_find_reward_button()
