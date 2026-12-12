@@ -17,6 +17,7 @@ task newapi_checkin/newapi_checkin.py
 | 变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
 | `QZD_API456` | 否 | 空 | 可萌中转站账密 `用户名#密码`，多账号用 `&` 或换行分隔 |
+| `QZD_API456_TOKEN` | 否 | 空 | 可萌访问令牌（PAT，`nap_` 开头）。配置后跳过登录直接签到；只配令牌不配账密也能运行 |
 | `QZD_GEMAI` | 否 | 空 | 哈基米 API 站账密，格式同上 |
 | `QZD_DZZI` | 否 | 空 | DZZI.AI 账密，格式同上 |
 | `QZD_CUSTOM` | 否 | 空 | JSON 数组，自定义站点，见下 |
@@ -30,7 +31,9 @@ task newapi_checkin/newapi_checkin.py
 | `QZD_VLM_PROXY` | 否 | 空 | 仅视觉模型请求用的代理；不填则直连，不继承 `QZD_PROXY` |
 | `QZD_CAPTCHA_ATTEMPTS` | 否 | `3` | 图形验证码最多重试次数 |
 
-内置站点：`api456`（api456.me，Bearer Token）、`gemai`（api.gemai.cc，New-Api-User Header）、`dzzi`（api.dzzi.ai，Bearer Token + 算术图形验证码）。
+内置站点：`api456`（api456.me，Bearer Token / PAT）、`gemai`（api.gemai.cc，New-Api-User Header）、`dzzi`（api.dzzi.ai，Bearer Token + 算术图形验证码）。
+
+> **可萌已启用 Cloudflare Turnstile**：登录接口要求浏览器验证码，脚本无法自动通过。请用站点后台的访问令牌（PAT）代替账密登录，见下方「常见问题」。
 
 > 从旧的独立脚本 `dzzi-auto-checkin` 迁移：`DZZI_ACCOUNTS`（`用户名|密码`）改为 `QZD_DZZI`（`用户名#密码`），任务命令改为 `task newapi_checkin/newapi_checkin.py`。
 
@@ -64,10 +67,12 @@ task newapi_checkin/newapi_checkin.py
 ## 凭证获取
 
 - 内置站点直接用账号密码，脚本自动登录并提取 Token / Cookie，无需手动抓取。
+- 例外：可萌中转站登录已启用 Turnstile，请改用 `QZD_API456_TOKEN`（PAT），获取方式见「常见问题」。
 - DZZI.AI 必须配 `QZD_VLM`：三段用 `#` 连接 `base_url#api_key#model`。`base_url` 指向内网时不要配 `QZD_PROXY`，确需代理用 `QZD_VLM_PROXY`。
 
 ## 常见问题
 
+- **可萌报 `TURNSTILE_REQUIRED` / 「登录已启用 Cloudflare Turnstile」** → 站点登录加了人机验证，账密登录不可用。打开 https://api456.me/security → **Access tokens** → **Create access token**：名称随意（如 `qinglong-checkin`），有效期选 **Never expires**，权限勾选 **钱包 → 编辑**（`wallet:write`）和 **个人资料 → 查看**（`profile:read`）；创建后复制 `nap_...`，填入青龙环境变量 `QZD_API456_TOKEN`。脚本会跳过登录直接签到，不写 `.token` 缓存；PAT 失效时到同一页面重新创建即可。
 - **DZZI 报「未配置 QZD_VLM」/「QZD_VLM 格式应为 base_url#api_key#model」** → 按上面三段格式补全；只影响 DZZI，其余站点照常签到。
 - **「视觉模型返回空内容」** → 思考型模型的典型表现，token 预算被思考过程吃光；调大 `QZD_VLM_MAX_TOKENS`（如 `4096`）与 `QZD_VLM_TIMEOUT`（如 `120`）。
 - **「图形验证码未通过（已重试 N 次）」** → 换更强的视觉模型或调大 `QZD_CAPTCHA_ATTEMPTS`；日志出现「视觉模型返回 HTTP xxx」多为欠费或模型不支持图片；下次运行若会话 Cookie 仍有效会走 refresh 续期，不再触发验证码。

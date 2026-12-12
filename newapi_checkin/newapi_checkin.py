@@ -14,8 +14,10 @@ cron: 8 8 * * *
 
 环境变量：
   QZD_API456    用户名#密码 (多账号 & 分隔)
+  QZD_API456_TOKEN  可萌访问令牌（PAT，nap_ 开头）；配置后跳过登录直接签到
   QZD_GEMAI     用户名#密码 (多账号 & 分隔)
   QZD_DZZI      用户名#密码 (多账号 & 分隔)
+  QZD_<站点>_TOKEN  内置站点访问令牌覆盖（api456/gemai/dzzi 通用）
   QZD_CUSTOM    JSON 数组   高级用户自定义站点（详见 README）
   QZD_NOTIFY    true/false  默认 true，是否调用青龙 notify.py 推送
   QZD_NOTIFY_ONLY_FAIL  true/false  默认 false，true 时仅在有失败时推送
@@ -469,6 +471,13 @@ def _classify_login_error(status_code: int, resp_text: str, default_msg: str) ->
             return f"账号不存在或认证失败 (HTTP 401): {(resp_text or '')[:200]}"
         return f"认证失败 (HTTP 401): {(resp_text or '')[:200]}"
     if status_code == 403:
+        if "turnstile" in text:
+            return (
+                "站点登录已启用 Cloudflare Turnstile，脚本无法自动通过；"
+                "请在站点后台创建访问令牌（PAT），并配置 QZD_<站点>_TOKEN"
+                "（可萌为 QZD_API456_TOKEN）"
+                f" | 响应: {(resp_text or '')[:200]}"
+            )
         return f"账号被禁止访问 (HTTP 403): {(resp_text or '')[:200]}"
     if status_code == 404:
         return "登录接口不存在 (HTTP 404): 请检查站点配置中的登录URL是否正确"
@@ -497,16 +506,18 @@ def _classify_signin_error(status_code: int, resp_text: str) -> str:
 
 # ====================== 通用 API 签到执行器 ======================
 
-def execute_signin(site_key: str, api_config: dict, username: str, password: str) -> dict:
+def execute_signin(site_key: str, api_config: dict, username: str, password: str,
+                   token_override: str = "") -> dict:
     """
     通用 API 签到执行器（同步 requests 版本，对应源项目 _do_execute_signin）。
 
     流程：
-      1. 如果配置了 login_url，先登录拿到 token / cookies
+      1. 如果配置了 login_url，先登录拿到 token / cookies；
+         若调用方提供了 token_override（如 New API PAT），直接使用该令牌
       2. 构造签到请求头与请求体（支持 {{token}} / {{username}} / {{cookie}} 变量）
       3. 发起签到请求
       4. 根据 success_field / message_field 判定结果
-      5. 401 时清缓存重新登录后重试一次
+      5. 401 时清缓存重新登录后重试一次（仅非 token_override 模式）
     """
     config = api_config or {}
     session = _new_session()
@@ -516,7 +527,12 @@ def execute_signin(site_key: str, api_config: dict, username: str, password: str
     # =============== Step 1: 登录（优先复用缓存凭证） ===============
     token = ""
     login_url = (config.get("login_url") or "").strip()
-    if login_url:
+    if token_override:
+        # 长期访问令牌（PAT）：不登录、不写缓存，避免每天撞登录验证码；
+        # 401 也不回退登录，直接把错误交给上层
+        token = token_override
+        print("  🔑 使用环境变量中的访问令牌，跳过登录")
+    elif login_url:
         cached = load_token_cache(cache_path)
         if _cache_is_valid(cached):
             token = cached["token"]
@@ -552,7 +568,8 @@ def execute_signin(site_key: str, api_config: dict, username: str, password: str
 
     # =============== Step 2: 签到 ===============
     result = _do_signin(session, config, username, password, token,
-                        allow_retry=bool(login_url), cache_path=cache_path)
+                        allow_retry=bool(login_url) and not token_override,
+                        cache_path=None if token_override else cache_path)
 
     # =============== Step 3: 组装余额 / 奖励信息 ===============
     # 401 重试路径会用刷新后的 token 重签，_final_token 保证此处拿到的是最终有效凭证
@@ -1375,12 +1392,16 @@ def collect_tasks():
     # 内置预设
     for env_name, preset_key in ENV_PRESET_MAP.items():
         env_value = os.environ.get(env_name, "")
-        if not env_value:
+        # 访问令牌（PAT）可单独使用：只有 TOKEN 没有账密也能签到
+        token_override = (os.environ.get(f"QZD_{preset_key.upper()}_TOKEN") or "").strip()
+        if not env_value and not token_override:
             continue
         preset = SITE_PRESETS.get(preset_key)
         if not preset:
             continue
         accounts = parse_credentials(env_value)
+        if not accounts and token_override:
+            accounts = [(f"{preset_key}-token", "")]
         for u, p in accounts:
             tasks.append({
                 "site_key": preset_key,
@@ -1389,6 +1410,7 @@ def collect_tasks():
                 "api_config": preset["api_config"],
                 "username": u,
                 "password": p,
+                "token_override": token_override,
             })
 
     # 自定义站点 QZD_CUSTOM
@@ -1408,16 +1430,18 @@ def collect_tasks():
                 api_config = item.get("api_config") or {}
                 username = item.get("username", "")
                 password = item.get("password", "")
-                if not username or not password:
-                    print(f"⚠️ QZD_CUSTOM[{idx}] {name} 缺少 username/password，已跳过")
+                token_override = str(item.get("token") or "").strip()
+                if (not username or not password) and not token_override:
+                    print(f"⚠️ QZD_CUSTOM[{idx}] {name} 缺少 username/password 或 token，已跳过")
                     continue
                 tasks.append({
                     "site_key": f"custom_{idx}",
                     "site_name": name,
                     "type": stype,
                     "api_config": api_config,
-                    "username": username,
+                    "username": username or name,
                     "password": password,
+                    "token_override": token_override,
                 })
         except json.JSONDecodeError as e:
             print(f"⚠️ QZD_CUSTOM 不是合法 JSON: {e}")
@@ -1434,12 +1458,13 @@ def run_one_task(task) -> dict:
     api_config = task.get("api_config") or {}
     username = task.get("username", "")
     password = task.get("password", "")
+    token_override = task.get("token_override", "")
 
     try:
         if site_type == "discuz":
             return discuz_sign_in(site_key, api_config, username, password)
         else:
-            return execute_signin(site_key, api_config, username, password)
+            return execute_signin(site_key, api_config, username, password, token_override)
     except Exception as e:
         traceback.print_exc()
         return {"success": False, "error": f"任务执行异常: {str(e)[:300]}"}

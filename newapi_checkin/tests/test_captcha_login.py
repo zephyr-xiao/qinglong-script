@@ -381,6 +381,33 @@ class TestRefreshFlow(unittest.TestCase):
         login_mock.assert_called_once()
 
 
+class TestTokenOverride(unittest.TestCase):
+    def test_token_override_skips_login_and_cache(self):
+        """PAT 模式：不登录、不刷新、不写缓存，直接把令牌交给签到。"""
+        config = base_config()
+        session = FakeSession()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            with mock.patch.object(nap, "TOKEN_DIR", cache_dir), \
+                 mock.patch.object(nap, "_new_session", return_value=session), \
+                 mock.patch.object(nap, "_fetch_quota", return_value=None), \
+                 mock.patch.object(nap, "_do_signin",
+                                   return_value={"success": True, "message": "签到成功"}) as signin_mock, \
+                 mock.patch.object(nap, "_do_login",
+                                   side_effect=AssertionError("PAT 模式不应登录")), \
+                 mock.patch.object(nap, "_try_refresh_token",
+                                   side_effect=AssertionError("PAT 模式不应刷新")):
+                result = nap.execute_signin("api456", config, "demo_user", "test123", "nap_test_token")
+                self.assertEqual(list(cache_dir.glob("*.json")), [])
+
+        self.assertTrue(result["success"], msg=result)
+        args, kwargs = signin_mock.call_args
+        self.assertEqual(args[4], "nap_test_token")
+        self.assertFalse(kwargs["allow_retry"])
+        self.assertIsNone(kwargs["cache_path"])
+
+
 class TestCachePayload(unittest.TestCase):
     def test_payload_keeps_sid_and_token_type(self):
         session = FakeSession()
@@ -402,6 +429,52 @@ class TestCachePayload(unittest.TestCase):
 
     def test_legacy_cache_without_new_fields_still_valid(self):
         self.assertTrue(nap._cache_is_valid({"token": "tok", "cookies": []}))
+
+
+class TestTokenOnlyTasks(unittest.TestCase):
+    """只配 TOKEN、不配账密时也要生成任务（PAT 是独立凭证）。"""
+
+    def _clear_site_env(self):
+        for name in ("QZD_API456", "QZD_API456_TOKEN", "QZD_GEMAI", "QZD_GEMAI_TOKEN",
+                     "QZD_DZZI", "QZD_DZZI_TOKEN", "QZD_CUSTOM"):
+            os.environ.pop(name, None)
+
+    def test_builtin_token_only(self):
+        with mock.patch.dict(os.environ, {"QZD_API456_TOKEN": "nap_test_token"}, clear=False):
+            self._clear_site_env()
+            os.environ["QZD_API456_TOKEN"] = "nap_test_token"
+            tasks = nap.collect_tasks()
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["site_key"], "api456")
+        self.assertEqual(tasks[0]["token_override"], "nap_test_token")
+        self.assertEqual(tasks[0]["username"], "api456-token")
+
+    def test_custom_token_only(self):
+        custom = json.dumps([{
+            "name": "示例站点",
+            "token": "nap_custom_token",
+            "api_config": {"signin_url": "https://example.com/api/user/checkin"},
+        }], ensure_ascii=False)
+        with mock.patch.dict(os.environ, {"QZD_CUSTOM": custom}, clear=False):
+            self._clear_site_env()
+            os.environ["QZD_CUSTOM"] = custom
+            tasks = nap.collect_tasks()
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["token_override"], "nap_custom_token")
+        self.assertEqual(tasks[0]["username"], "示例站点")
+
+
+class TestTurnstileHint(unittest.TestCase):
+    def test_403_turnstile_message_points_to_pat(self):
+        message = nap._classify_login_error(
+            403,
+            '{"code":"TURNSTILE_REQUIRED","message":"Turnstile token is empty","success":false}',
+            "账号被禁止访问",
+        )
+        self.assertIn("Turnstile", message)
+        self.assertIn("QZD_API456_TOKEN", message)
 
 
 if __name__ == "__main__":
