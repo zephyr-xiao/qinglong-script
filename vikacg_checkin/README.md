@@ -1,6 +1,6 @@
 # 维咔 VikACG 签到（vikacg_checkin）
 
-维咔VikACG[V站]（https://www.vikacg.cc）每日钱包签到领积分，纯 API 免验证码，青龙面板 Python 脚本。站点是 Nuxt 3 SSR 应用，同源 API 为 `https://www.vikacg.cc/api/vikacg/v1/*`；登录下发 JWT 双 token（有效期 30 天），用 `Authorization: Bearer <token>` 鉴权，签到端点 `userMission` 幂等友好：已签到返回 HTTP 409「用户今天已签到」，按成功处理。
+维咔VikACG[V站]（https://www.vikacg.work）每日钱包签到领积分，纯 API 免验证码，青龙面板 Python 脚本。站点是 Nuxt 3 SSR 应用，同源 API 为 `https://www.vikacg.work/api/vikacg/v1/*`；登录下发 JWT 双 token（有效期 30 天），用 `Authorization: Bearer <token>` 鉴权，签到端点 `userMission` 幂等友好：已签到返回 HTTP 409「用户今天已签到」，按成功处理。
 
 ## 青龙任务命令
 
@@ -21,7 +21,7 @@ task vikacg_checkin/vikacg_checkin.py
 | `VIKACG_NOTIFY_ONLY_FAIL` | 否 | `false` | 仅失败时推送（全成功静默） |
 | `VIKACG_TIMEOUT` | 否 | `30` | HTTP 超时秒数 |
 | `VIKACG_DEBUG` | 否 | `false` | 输出 token 来源等调试细节 |
-| `VIKACG_BASE_URL` | 否 | `https://www.vikacg.cc` | 站点地址（用备用域名时改） |
+| `VIKACG_BASE_URL` | 否 | `https://www.vikacg.work` | 站点地址（用备用域名时改） |
 
 示例：`VIKACG_ACCOUNTS=user1@example.com#pass1&user2@example.com#pass2`
 
@@ -47,6 +47,7 @@ pip install curl_cffi
 - **直连时偶发 SSLError** → 大陆到 Cloudflare 的 reset 是成片出现的，脚本自动重试 2 次自愈；想彻底稳定就配代理。
 - **提示密码错误** → 检查 `VIKACG_ACCOUNTS` 的 `#` 分隔是否正确；密码本身含 `#` 时按首个 `#` 切分。
 - **换密码后失效** → 删掉 `vikacg_token.json` 中该账号条目（或整个文件），下次运行自动重登。
+- **报「401 需要认证令牌」** → 站点已迁移主域名：`www.vikacg.cc` 会 308 跳转到 `www.vikacg.work`，而 curl/requests 跨域重定向时会剥离 `Authorization` 头。表现为「登录成功（登录不需要鉴权头）、签到却 401」。保持 `VIKACG_BASE_URL` 为默认的 `https://www.vikacg.work`，或用环境变量显式指定当前主域名。
 - **重试范围** → 连接类异常（连接 / 响应超时、连接失败、代理失败、TLS 失败）重试 2 次（间隔 3s、6s），业务响应（4xx/5xx）不重试；Cloudflare 挑战页（403 + `Cf-Mitigated: challenge`）同样重试 2 次。非 JSON 响应会去 HTML 标签后截断进日志，不会把 HTML 原文带进推送。
 
 ## 来源

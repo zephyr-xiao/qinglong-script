@@ -3,7 +3,7 @@
 new Env('维咔VikACG签到');
 cron: 23 8 * * *
 
-维咔VikACG（www.vikacg.cc，V站）每日钱包签到领积分，纯 API 免验证码。
+维咔VikACG（www.vikacg.work，V站）每日钱包签到领积分，纯 API 免验证码。
 流程：账密登录换 JWT 双 token（30 天）→ 每日签到（userMission）→ 青龙 notify.py 推送。
 登录态（token + 设备指纹）按账号本地缓存复用：缓存有效直接签到；401 先用 refreshToken
 静默续期、失败才重新账密登录（缓存只存凭证不存密码，原子写 + 0600 收口）。设备指纹
@@ -37,7 +37,7 @@ curl_cffi 的 Chrome 指纹；未安装时回退 requests，但代理路由会�
                          代理才直连；设 none/direct 表示强制直连。直连路由在 curl_cffi 下
                          约 50% 成功率（成片 SSLError），所以代理优先、直连兜底
   VIKACG_INSECURE        true/false 跳过 TLS 证书校验（自签代理场景），默认 false
-  VIKACG_BASE_URL        站点地址，默认 https://www.vikacg.cc（备用域名时改）
+  VIKACG_BASE_URL        站点地址，默认 https://www.vikacg.work（备用域名时改）
 作者: zephyr_xiao
 """
 import base64
@@ -125,7 +125,10 @@ def send_notify(title: str, content: str) -> bool:
 
 # ============ 常量与环境变量 ============
 
-BASE_URL = os.getenv("VIKACG_BASE_URL", "https://www.vikacg.cc").rstrip("/")
+# 站点主域名已迁移到 .work。旧域名 www.vikacg.cc 会 308 跳转，而 curl/requests 跨域
+# 重定向时会按安全策略剥离 Authorization 头，签到请求会收到 401「需要认证令牌」；
+# 登录本身不需要鉴权头，所以表现为「能登录、签到却 401」。必须直连当前主域名。
+BASE_URL = os.getenv("VIKACG_BASE_URL", "https://www.vikacg.work").rstrip("/")
 API_BASE = BASE_URL + "/api/vikacg/v1"
 TOKEN_CACHE_FILE = Path(__file__).resolve().parent / "vikacg_token.json"
 
