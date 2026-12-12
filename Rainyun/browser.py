@@ -1,10 +1,17 @@
-"""Playwright 浏览器层：Xvfb 虚拟显示 + 有头 Chromium + 反检测。
+"""Playwright 浏览器层：Xvfb 虚拟显示 + 有头 Chromium。
 
 雨云签到提交强制走 Cap（cap.rainyun.cn）人机验证，服务端会校验 instrumentation
 采集到的浏览器行为数据。实测结论：
 - headless 浏览器会被 Cap 判为自动化（headless_token / SwiftShader / webdriver）
 - Selenium 的合成点击无指针轨迹，行为分不足
 - Playwright + Xvfb 有头 Chromium 可以正常通过
+- 不要在 navigator 上定义任何自有属性：Cap 会扫描
+  Object.getOwnPropertyNames(navigator)，命中 webdriver/languages/hardwareConcurrency
+  等名字即判 automated_browser；window 上的 Playwright 标记（__pwInitScripts 等）同理
+- 不要用 Playwright 的 locale 覆盖：它只作用于主框架，Worker 仍报系统默认语言，
+  Cap 的 worker_mismatch（阻塞级）会因主页面与 Worker 语言不一致判自动化
+- 不要用固定 viewport：Playwright 会把 window.screen 伪装成视口尺寸，Cap 的
+  viewport_override（阻塞级）会判自动化；Xvfb 屏幕要略大于浏览器窗口
 
 因此本模块统一负责浏览器生命周期，main.py 只依赖 page/context 对象。
 """
@@ -20,9 +27,10 @@ from playwright.sync_api import sync_playwright
 
 # Xvfb 虚拟显示器编号：避开常见的 :0（真实桌面）
 XVFB_DISPLAY = ":99"
-# 分辨率够用即可：Cap 的 instrumentation 会在 20 秒内跑完 WASM 编译探测与
-# 数十项环境检查，分辨率越高渲染开销越大，越容易在弱 CPU 容器里超时
-XVFB_SCREEN = "1280x720x24"
+# 分辨率要比浏览器窗口（--window-size=1280,720）大：Cap 会检查
+# innerHeight === screen.height 且 outerHeight > innerHeight（固定 viewport 的特征），
+# 屏幕和视口一样高会被判自动化；1280x800 同时保持渲染开销可控
+XVFB_SCREEN = "1280x800x24"
 
 # 候选浏览器二进制：Playwright 自带 Chromium 优先，其次系统 Chrome
 CHROMIUM_BINARY_CANDIDATES = [
@@ -141,32 +149,6 @@ def stop_xvfb() -> None:
     _xvfb_proc = None
 
 
-# 反检测补丁：只改 Cap 明确会读的几个属性，尽量少动原型链。
-# Cap 的 instrumentation 会遍历 21 个原生函数校验 "[native code]" 标记，
-# 改写越多越容易被判 tampered，因此这里保持最小集。
-STEALTH_PATCH = """
-try {
-  Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-} catch (e) {}
-try {
-  Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en']});
-} catch (e) {}
-try {
-  if (!window.chrome) window.chrome = {runtime: {}};
-} catch (e) {}
-"""
-
-# CPU 核数伪装：Cap 按 navigator.hardwareConcurrency 开 worker，容器看到 4 核就
-# 开 4 个 HashWX worker 并行抢 CPU，反而让 instrumentation 采集（有 20 秒硬超时）
-# 抢不到算力而超时。报小一点核数可减少并行 worker，给采集脚本留出 CPU。
-CPU_CORES_PATCH = """
-try {
-  Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 2});
-  Object.defineProperty(navigator, 'deviceMemory', {get: () => 4});
-} catch (e) {}
-"""
-
-
 class BrowserSession:
     """一次浏览器会话：持有 playwright/browser/context/page，统一负责清理。"""
 
@@ -239,22 +221,23 @@ def init_browser(config: dict) -> BrowserSession:
                 "--disable-features=Translate,BackForwardCache,AcceptCHFrame",
             ],
         )
+        # 不要设置 locale：Playwright 的 locale 覆盖只作用于主框架，Worker 仍报
+        # 系统默认语言，Cap 的 worker_mismatch（阻塞级）会因此判 automated_browser。
+        # 保持浏览器原生语言（en-US），主页面与 Worker 才能一致。
+        # no_viewport=True：固定 viewport 会把 window.screen 也伪装成视口尺寸，
+        # Cap 的 viewport_override（阻塞级）会因 innerHeight === screen.height
+        # 且 outerHeight 更大而判自动化；改用真实窗口尺寸。
         context = browser.new_context(
-            viewport={"width": 1280, "height": 720},
-            locale="zh-CN",
+            no_viewport=True,
             timezone_id="Asia/Shanghai",
             user_agent=user_agent,
         )
-        # init script 必须在任何页面加载前注册，否则 Cap 会先看到 webdriver=true
-        context.add_init_script(script=STEALTH_PATCH)
-        # 单独注入核数伪装，便于配置开关（关闭后恢复真实 hardwareConcurrency）
-        if config.get("limit_cpu_cores", True):
-            context.add_init_script(script=CPU_CORES_PATCH)
-
-        # stealth.min.js 默认不注入：Cap 的 instrumentation 会校验 21 个原生函数
-        # 是否为未篡改的原生实现（检查 "[native code]"），stealth 大量改写原型方法
-        # 会触发该校验导致采集失败/超时。上面的 STEALTH_PATCH 已覆盖关键特征。
+        # 刻意不注入任何 add_init_script：Cap 会扫描 navigator 的自有属性与
+        # window 上的 Playwright 标记（__pwInitScripts 等），任何指纹补丁都会
+        # 命中 automated_browser。webdriver 由启动参数
+        # --disable-blink-features=AutomationControlled 处理，语言保持浏览器原生值。
         if config.get("use_stealth_js", False):
+            # 仅供调试：stealth.min.js 的原型链改写同样会被 Cap 判为篡改
             stealth_path = config.get("stealth_js_path", "./stealth.min.js")
             script_dir = os.path.dirname(os.path.abspath(__file__))
             stealth_abs = os.path.abspath(os.path.join(script_dir, stealth_path))
@@ -321,11 +304,21 @@ def attach_console_logger(page, sink: list) -> None:
 
 
 def attach_network_logger(page, sink: list) -> None:
-    """记录 4xx/5xx 与失败请求，用于定位接口级拒绝。"""
+    """记录 4xx/5xx 与失败请求，用于定位接口级拒绝。
+
+    Cap 的 /redeem 被拒时，响应体会给出 blockedBy 等判定细节；这是区分
+    「浏览器自检没过」与「服务端判定环境异常」的唯一直接证据，单独抓下来。
+    """
     def on_response(resp):
         try:
             if resp.status >= 400:
-                sink.append(f"{resp.status} {resp.request.method} {resp.url[:160]}")
+                line = f"{resp.status} {resp.request.method} {resp.url[:160]}"
+                if "cap.rainyun.cn" in resp.url and "/redeem" in resp.url:
+                    try:
+                        line += f" body={resp.text()[:800]}"
+                    except Exception:
+                        line += " body=<读取失败>"
+                sink.append(line)
         except Exception:
             pass
 

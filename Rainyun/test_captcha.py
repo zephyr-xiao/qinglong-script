@@ -438,6 +438,16 @@ def test_classify_sign_state():
     # 近似反例：「今日可领取」「未领取」都含「领取」字样，不能被误判成 done
     assert main.classify_sign_state(status_text="今日可领取") == main.SIGN_STATE_UNKNOWN
     assert main.classify_sign_state(status_text="未领取") == main.SIGN_STATE_UNKNOWN
+    # 未绑定手机号/微信：卡片 badge、弹窗标题、状态行三种文案都要识别
+    assert main.classify_sign_state(
+        badge_text="每日签到 需绑定 积分或抽奖券"
+    ) == main.SIGN_STATE_BINDING_REQUIRED
+    assert main.classify_sign_state(modal_title="签到前需完成绑定") == main.SIGN_STATE_BINDING_REQUIRED
+    assert main.classify_sign_state(
+        status_text="签到前请先绑定手机号和微信"
+    ) == main.SIGN_STATE_BINDING_REQUIRED
+    # 普通「绑定」说明文案不能被误判成前置条件
+    assert main.classify_sign_state(badge_text="绑定微信可得 2000 积分") == main.SIGN_STATE_UNKNOWN
 
 
 class FakeLocator:
@@ -578,6 +588,27 @@ def test_wait_sign_result_timeout():
     elapsed = time.time() - started
     assert ok is False
     assert elapsed < 8, elapsed  # 必须在超时附近返回，不能无限轮询
+
+
+def test_wait_sign_result_binding_required():
+    """状态行出现绑定提示时必须立即返回 False，并把原因标记到 result。"""
+    main = _load_main_module()
+
+    status_locator = FakeLocator(text="签到前请先绑定手机号和微信")
+    page = FakePage(elements={main.SIGN_MODAL_STATUS_CSS: status_locator})
+    ctx = type("Ctx", (), {
+        "page": page,
+        "config": {"points_to_cny_rate": 2000},
+    })()
+    result = main.AccountResult(username="demo@example.com", points_before=0)
+
+    started = time.time()
+    # quiet_seconds=0 跳过静默期，验证命中绑定文案后不会空转到超时
+    ok = main.wait_sign_result(ctx, result, timeout=30, quiet_seconds=0)
+    elapsed = time.time() - started
+    assert ok is False
+    assert result.binding_required is True
+    assert elapsed < 8, elapsed
 
 
 def test_try_restore_session():
@@ -888,6 +919,8 @@ def main():
         print("find reward button: ok")
         test_wait_sign_result_timeout()
         print("wait sign result timeout: ok")
+        test_wait_sign_result_binding_required()
+        print("wait sign result binding required: ok")
         test_solve_cap_captcha()
         print("solve cap captcha: ok")
     print("ALL_TESTS_PASSED")

@@ -24,7 +24,7 @@ task Rainyun/main.py
 4. 点奖励后前端**不会直接提交**，而是先弹出独立的「人机验证」弹窗（Cap widget，open shadow DOM）。脚本自动点击弹窗里的复选框，触发 HashWX PoW + 浏览器行为采集；验证通过后弹窗自动关闭，前端才带 `cap_token` 提交签到接口。点中后静默 5 秒（没点中保留 25 秒）再轮询结果，**单次等待上限 90 秒**；未成功则刷新页面重试一次。单账号单次尝试最坏约 160 秒（等弹窗 20s + 等组件 10s + 等求解 45s + 轮询 90s）
 5. 判定成功依据：弹窗状态出现「已领取」→ 卡片变「已完成」→ 积分比签到前增加（兜底）
 
-Cap 验证依赖真实浏览器环境。脚本用 **Xvfb + 有头 Chromium** 运行，并注入最小反检测补丁（`navigator.webdriver`、`languages`、`window.chrome`），提交时用带轨迹的拟人鼠标点击。
+Cap 验证依赖真实浏览器环境。脚本用 **Xvfb + 有头 Chromium** 运行，**不注入任何指纹补丁**（Cap 会扫描 `navigator` 的自有属性与 `window` 上的 Playwright 标记，命中即判 `automated_browser`），`navigator.webdriver` 由启动参数 `--disable-blink-features=AutomationControlled` 处理，提交时用带轨迹的拟人鼠标点击。
 
 > **不要注入 `stealth.min.js`**（默认已关闭，`use_stealth_js: false`）。Cap 的 instrumentation 会遍历 21 个原生函数校验 `[native code]` 标记，stealth 大量改写原型链会触发该校验，导致 `instr_timeout` 采集超时。实测：开启 stealth 时稳定超时，关闭后一次通过。
 
@@ -89,8 +89,7 @@ RAINYUN_ACCOUNT=[["user1@example.com","pwd1","true","key1"],["user2@example.com"
 | `cookie_cache` | `true` | 会话 Cookie 落盘复用（`cookies/rainyun_{hash}.json`），命中则跳过登录；探测失败会回退登录流程（保留缓存，登录成功后覆盖）。冷启动时 SPA 在登录页停留数秒属正常，不会误删缓存 |
 | `chrome_binary_path` | 空 | 浏览器路径；留空自动探测 Playwright 自带 Chromium → 系统 Chrome |
 | `use_xvfb` | `true` | 用 Xvfb 虚拟显示跑有头浏览器。**必须保持 true**，无头会被 Cap 判为自动化 |
-| `limit_cpu_cores` | `true` | 伪装 `hardwareConcurrency=2`，减少 Cap 的并行 PoW worker，给 instrumentation 采集留 CPU |
-| `use_stealth_js` | `false` | **建议保持 false**。开启会注入 `stealth.min.js`，但其原型链改写会触发 Cap 的原生函数校验，导致 `instr_timeout` |
+| `use_stealth_js` | `false` | **建议保持 false**。开启会注入 `stealth.min.js`，其原型链改写会被 Cap 判为篡改/自动化 |
 | `stealth_js_path` | `./stealth.min.js` | 仅在 `use_stealth_js: true` 时生效 |
 
 ## 依赖安装
@@ -132,9 +131,11 @@ which Xvfb && ls /ql/data/.cache/ms-playwright/
 ## 常见问题
 
 - **验证码识别率低** → 先看 `captcha_debug/<时间戳>/annotated.jpg` 与 `meta.json`，区分「检测框没找到图标」还是「匹配分数偏低」；可降低 `similarity_threshold`（如 0.3）或设 `captcha_retry_limit: -1`。注意这套点选验证码只用于**登录**，签到用的是 Cap PoW。
+- **签到失败且日志出现 `instr_blocked` / `automated_browser`** → Cap 判定浏览器是自动化环境。常见原因：在 `navigator` 上定义了自有属性（`webdriver`、`languages`、`hardwareConcurrency` 等）、`window` 上残留 Playwright 标记（`__pwInitScripts`）、Playwright 的 locale 覆盖导致主页面与 Worker 语言不一致（`worker_mismatch`）、固定 viewport 导致 `window.screen` 被伪装成视口尺寸（`viewport_override`）、或开启了 `use_stealth_js`。脚本默认不注入指纹补丁、不覆盖 locale、不使用固定 viewport，保持原生浏览器即可通过；`/redeem` 的响应体会打印在「网络失败请求」里，可直接看到服务端 reason。
 - **签到失败且日志出现 `instr_timeout` / `Instrumentation timed out`** → Cap 的浏览器行为采集有前端硬编码 20 秒超时。常见原因：① 开了 `use_stealth_js`（原型链改写触发原生校验）② 容器 CPU 太紧张。脚本已内置自动重试一次。
 - **日志出现 `未捕获到签到提交请求`** → 先看前面有没有 `🖱️ 点击人机验证复选框`。没有的话是「人机验证」弹窗没被点中（选择器失效或弹窗未渲染）；有的话看 `📌/❌ Cap ...` 那行的 `data-state` 与文案判断 Cap 是超时还是被拒。
 - **签到报「未找到每日签到卡片」或「未找到奖励 500 积分」** → 雨云前端再次改版，页面选择器需要更新（`main.py` 顶部 `SIGN_*` 常量）。若日志里同时出现「登录态已失效（被重定向到登录页）」，则是缓存会话过期，脚本会自动完整登录并重试一次。
+- **签到报「账号未绑定手机号/微信」** → 雨云要求先绑定手机号与微信才能签到；未绑定时奖励按钮是 disabled，点击不会发提交请求。脚本识别到该前置条件后会直接失败并跳过重试，到雨云「账号设置 → 绑定邮箱&手机号 / 绑定微信&QQ」人工绑定即可（绑定手机 +1000、绑定微信 +2000 一次性积分）。
 - **Cookie 缓存过期** → 雨云会话有效期约 7 天。缓存探测只是优化项：冷启动时 SPA 带有效会话也会在 `/auth/login` 停留数秒，所以探测失败**不删缓存**，而是回退登录流程——登录页若因会话仍有效跳转到 `/dashboard`，脚本直接复用；真失效则表单登录并用新 Cookie 覆盖缓存，无需手工删除 `cookies/`。只有缓存里 Cookie 全部过期时才会自动清理。
 - **积分充足但续费失败** → 检查续费后余额是否 ≥ `min_points_reserve`、API Key 是否有效、服务器是否已到期。签到每天约 500 积分，7 天续费约需 2258 积分，注意留足余额。
 - **浏览器起不来 / `Missing X server`** → 容器缺 `Xvfb`（`apt install -y xvfb`），或 Playwright 的 Chromium 未装到持久目录（`PLAYWRIGHT_BROWSERS_PATH=/ql/data/.cache/ms-playwright playwright install chromium`）。

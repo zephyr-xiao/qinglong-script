@@ -79,6 +79,7 @@ class AccountResult:
     renew_summary: str = ""
     error_msg: str = ""
     auth_expired: bool = False   # 签到页被踢回登录页：用于触发一次完整重登
+    binding_required: bool = False  # 命中「未绑定手机号/微信」前置条件：跳过重试
     
     def is_success(self) -> bool:
         """是否成功"""
@@ -175,6 +176,10 @@ SIGN_REWARD_AMOUNT_CSS = ".daily-check-in__amount"
 
 # 卡片 badge 与模态框标题/状态里出现这些文案即视为「今天已领过」
 SIGN_DONE_TEXTS = ("已完成", "今日已签到", "已领取")
+# 卡片 badge / 弹窗标题 / 状态行出现这些文案即视为「未绑定手机号与微信」前置条件：
+# 未绑定时奖励按钮是 disabled，点击不会发提交请求，重试也不会改变结果
+SIGN_BINDING_TEXTS = ("需绑定", "需完成绑定", "请先绑定")
+SIGN_BINDING_FAIL_MSG = "账号未绑定手机号/微信，需在雨云「账号设置」人工绑定后才能签到"
 # 默认领取的奖励名，必须与页面 .daily-check-in__amount 的文案一致
 SIGN_REWARD_DEFAULT = "500 积分"
 
@@ -632,20 +637,25 @@ def read_points(ctx: RuntimeContext, wait_seconds: float = 5, quiet: bool = Fals
 
 SIGN_STATE_DONE = "done"
 SIGN_STATE_CLAIMABLE = "claimable"
+SIGN_STATE_BINDING_REQUIRED = "binding_required"
 SIGN_STATE_UNKNOWN = "unknown"
 
 
 def classify_sign_state(badge_text: str = "", modal_title: str = "", status_text: str = "") -> str:
-    """把签到页面文案归为 done / claimable / unknown 三态。
+    """把签到页面文案归为 done / claimable / binding_required / unknown 四态。
 
-    页面文案有三个来源：卡片 badge（已完成 / 去签到）、模态框标题（选择今日奖励 /
-    今日已签到）、模态框状态行（已领取 500 积分，明天再来）。任一出现「已完成」类
-    文案即视为今天已领过，避免重复提交任务被服务端拒绝。
+    页面文案有三个来源：卡片 badge（已完成 / 去签到 / 需绑定）、模态框标题（选择今日
+    奖励 / 今日已签到 / 签到前需完成绑定）、模态框状态行（已领取 500 积分，明天再来 /
+    签到前请先绑定手机号和微信）。任一出现「已完成」类文案即视为今天已领过，避免重复
+    提交任务被服务端拒绝；出现绑定提示则说明前置条件未满足，点击不会有任何效果。
     """
     combined = " ".join(p for p in (badge_text, modal_title, status_text) if p)
     for done_text in SIGN_DONE_TEXTS:
         if done_text in combined:
             return SIGN_STATE_DONE
+    for binding_text in SIGN_BINDING_TEXTS:
+        if binding_text in combined:
+            return SIGN_STATE_BINDING_REQUIRED
     if "去签到" in combined or "选择今日奖励" in combined:
         return SIGN_STATE_CLAIMABLE
     return SIGN_STATE_UNKNOWN
@@ -846,9 +856,15 @@ def wait_sign_result(ctx: RuntimeContext, result: AccountResult, timeout: float 
         status_text = read_text(ctx, SIGN_MODAL_STATUS_CSS, 0.5)
         if status_text:
             last_status = status_text
-            if classify_sign_state(status_text=status_text) == SIGN_STATE_DONE:
+            status_state = classify_sign_state(status_text=status_text)
+            if status_state == SIGN_STATE_DONE:
                 logger.info(f"📌 签到状态: {status_text}")
                 return True
+            if status_state == SIGN_STATE_BINDING_REQUIRED:
+                # 前置条件失败重试也不会改变，标记后由调用方立即收尾
+                result.binding_required = True
+                logger.info(f"📌 签到状态: {status_text}")
+                return False
 
         # 模态框可能已自动关闭，改看卡片 badge
         try:
@@ -927,9 +943,13 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
 
         card_text = card.inner_text(timeout=5000).strip()
         logger.info(f"📌 签到卡片文案: {card_text}")
-        if classify_sign_state(badge_text=card_text) == SIGN_STATE_DONE:
+        card_state = classify_sign_state(badge_text=card_text)
+        if card_state == SIGN_STATE_DONE:
             logger.info("📌 今日已签到，无需重复签到")
             return True
+        if card_state == SIGN_STATE_BINDING_REQUIRED:
+            result.binding_required = True
+            return fail(SIGN_BINDING_FAIL_MSG)
 
         logger.info("🖱️  点击签到卡片，打开签到弹窗")
         try:
@@ -947,9 +967,13 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
 
         modal_title = read_text(ctx, SIGN_MODAL_TITLE_CSS, 5)
         logger.info(f"📌 签到弹窗标题: {modal_title or '未读取到'}")
-        if classify_sign_state(modal_title=modal_title) == SIGN_STATE_DONE:
+        title_state = classify_sign_state(modal_title=modal_title)
+        if title_state == SIGN_STATE_DONE:
             logger.info("📌 今日已签到，无需重复签到")
             return True
+        if title_state == SIGN_STATE_BINDING_REQUIRED:
+            result.binding_required = True
+            return fail(SIGN_BINDING_FAIL_MSG)
 
         try:
             ctx.page.locator(SIGN_REWARDS_CSS).first.wait_for(state="attached", timeout=10000)
@@ -1005,6 +1029,9 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
             if wait_sign_result(ctx, result, timeout=90, quiet_seconds=quiet):
                 logger.info("✅ 签到奖励领取成功")
                 return True
+
+            if result.binding_required:
+                return fail(SIGN_BINDING_FAIL_MSG)
 
             _log_sign_api_result(ctx)
             _log_browser_console(ctx)
