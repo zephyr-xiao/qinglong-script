@@ -1269,84 +1269,112 @@ def sign_in_rainyun(account: Account, config: dict) -> AccountResult:
         logger.info("=" * 80 + "\n")
 
 
-def generate_summary_report(results: List[AccountResult], config: dict) -> str:
+def _format_duration(seconds: float) -> str:
+    """把秒数格式化成「8分12秒」/「42秒」，用于通知汇总行。"""
+    total = int(seconds)
+    if total < 60:
+        return f"{total}秒"
+    return f"{total // 60}分{total % 60:02d}秒"
+
+
+def _short_error(msg: str, limit: int = 80) -> str:
+    """把失败原因压成单行短文本：取首个非空行、压缩空白、超长截断。
+
+    通知里直接放 error_msg 时，Playwright 的多行堆栈会把推送撑爆；
+    完整堆栈仍保留在任务日志里。
     """
-    生成汇总报告
-    
+    first_line = ""
+    for line in (msg or "").splitlines():
+        line = " ".join(line.split())
+        if line:
+            first_line = line
+            break
+    if not first_line:
+        return "未知原因"
+    if len(first_line) > limit:
+        return first_line[:limit] + "…"
+    return first_line
+
+
+def build_notify_title(results: List[AccountResult]) -> str:
+    """按成功数生成通知标题，与仓库其他签到脚本的分级保持一致。"""
+    total = len(results)
+    if total == 0:
+        return "❌ 雨云签到 未解析到账号"
+    success = sum(1 for r in results if r.is_success())
+    if success == total:
+        return f"✅ 雨云签到 全部成功（{success}/{total}）"
+    if success == 0:
+        return f"❌ 雨云签到 全部失败（0/{total}）"
+    return f"⚠️ 雨云签到 部分失败（{success}/{total}）"
+
+
+def generate_summary_report(results: List[AccountResult], config: dict,
+                            elapsed_seconds: float = 0) -> str:
+    """生成 Markdown 汇总报告（日志与推送共用）。
+
+    排版目标：手机通知里三行内看完；失败原因只留首行，详细堆栈看日志。
+
     Args:
         results: 所有账号的执行结果
         config: 配置字典
-        
+        elapsed_seconds: 总耗时（秒），0 表示不展示
+
     Returns:
-        汇总报告文本
+        Markdown 报告文本
     """
-    rate = config["points_to_cny_rate"]
-    lines = []
-    lines.append("=" * 60)
-    lines.append("📊 雨云签到任务执行报告")
-    lines.append("=" * 60)
-    
-    # 统计信息
     total = len(results)
+    if total == 0:
+        return "**雨云签到**\n❌ 未解析到任何账号，请检查 RAINYUN_ACCOUNT 配置"
+
+    rate = config["points_to_cny_rate"]
     success = sum(1 for r in results if r.is_success())
-    failed = total - success
-    
-    lines.append(f"\n📈 总体统计:")
-    lines.append(f"  总账号数: {total}")
-    lines.append(f"  ✅ 成功: {success}")
-    lines.append(f"  ❌ 失败: {failed}")
-    
+    icon = "✅" if success == total else ("❌" if success == 0 else "⚠️")
+
     # 积分统计：只累加成功读取到的值（未配置 API Key 时来自页面抓取）
-    total_points_before = sum(r.points_before for r in results)
-    total_points_after = sum(r.points_after for r in results)
+    total_before = sum(r.points_before for r in results)
+    total_after = sum(r.points_after for r in results)
     total_earned = sum(r.points_earned for r in results)
-    
-    if total_points_after > 0:
-        lines.append(f"\n💰 积分统计:")
-        if total_points_before > 0:
-            lines.append(f"  签到前总积分: {total_points_before}")
-        lines.append(f"  签到后总积分: {total_points_after}")
-        if total_points_before > 0:
-            lines.append(f"  本次获得: {total_earned} 分")
-        lines.append(f"  约合人民币: {total_points_after / rate:.2f} 元")
-    
-    # 各账号详情
-    lines.append(f"\n📋 各账号详情:")
-    lines.append("-" * 60)
-    
-    for idx, result in enumerate(results, 1):
-        lines.append(f"\n【账号 {idx}】 {result.username}")
-        
-        if result.is_success():
-            lines.append(f"  状态: ✅ 成功")
+
+    summary_parts = [f"{icon} {success}/{total} 成功"]
+    if total_after > 0:
+        if total_before > 0:
+            summary_parts.append(f"{total_earned:+d} 积分（≈{total_earned / rate:.2f} 元）")
         else:
-            lines.append(f"  状态: ❌ 失败")
-            lines.append(f"  原因: {result.error_msg}")
-        
-        # 积分行：前后都有展示变化，只有当前值展示余额，登录成功但读不到则明确提示
-        if result.points_after > 0:
-            if result.points_before > 0:
-                lines.append(
-                    f"  积分: {result.points_before} → {result.points_after} "
-                    f"({result.points_earned:+d})，约 {result.points_after / rate:.2f} 元"
-                )
-            else:
-                lines.append(f"  当前积分: {result.points_after}，约 {result.points_after / rate:.2f} 元")
-        elif result.login_success:
-            lines.append("  积分: 获取失败")
-        
+            summary_parts.append(f"余额 {total_after} 积分（≈{total_after / rate:.2f} 元）")
+    if elapsed_seconds > 0:
+        summary_parts.append(f"耗时 {_format_duration(elapsed_seconds)}")
+
+    lines = [
+        f"**雨云签到 · {time.strftime('%m-%d')}**",
+        " ｜ ".join(summary_parts),
+        "",
+    ]
+
+    for result in results:
         if result.is_success():
-            if result.auto_renew_enabled:
-                lines.append(f"  自动续费: ✅ 已启用")
-                if result.renew_summary:
-                    lines.append(f"    {result.renew_summary}")
+            if result.points_before > 0 and result.points_after > 0:
+                detail = (
+                    f"{result.points_before} → {result.points_after}"
+                    f"（{result.points_earned:+d}）"
+                )
+            elif result.points_after > 0:
+                detail = f"当前 {result.points_after} 积分"
             else:
-                lines.append(f"  自动续费: ⏭️  未启用")
-    
-    lines.append("\n" + "=" * 60)
-    lines.append(f"📅 执行时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    lines.append("=" * 60)
-    
+                detail = "签到成功（积分未读取）"
+            lines.append(f"- ✅ **{result.username}**：{detail}")
+            if result.auto_renew_enabled and result.renew_summary:
+                lines.append(f"  - 🔄 {result.renew_summary}")
+        else:
+            if not result.login_success:
+                reason = f"登录失败：{_short_error(result.error_msg)}"
+            elif result.binding_required:
+                reason = "未绑定手机号/微信"
+            else:
+                reason = f"签到失败：{_short_error(result.error_msg)}"
+            suffix = f"（当前 {result.points_after}）" if result.points_after > 0 else ""
+            lines.append(f"- ❌ **{result.username}**：{reason}{suffix}")
+
     return "\n".join(lines)
 
 
@@ -1412,12 +1440,11 @@ def main():
     logger.info(f"⏱️  总耗时: {minutes} 分钟 {seconds} 秒")
     logger.info("=" * 80)
     
-    # 生成并发送通知
-    summary_report = generate_summary_report(all_results, config)
+    # 生成并发送通知：正文 Markdown 紧凑排版，标题按成功数分级
+    summary_report = generate_summary_report(all_results, config, elapsed_time)
     logger.info("\n" + summary_report)
-    
-    # 发送通知
-    send_notification("雨云签到任务完成", summary_report)
+
+    send_notification(build_notify_title(all_results), summary_report)
 
     # 退出码决定青龙面板显示成功还是失败：任一账号失败即返回非 0，
     # 避免「全失败仍显示绿色成功」掩盖问题；账号列表为空同样算失败，

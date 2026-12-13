@@ -611,6 +611,79 @@ def test_wait_sign_result_binding_required():
     assert elapsed < 8, elapsed
 
 
+def test_generate_summary_report():
+    """通知排版：标题分级、单行账号摘要、失败原因截断、续费子行。"""
+    main = _load_main_module()
+    config = {"points_to_cny_rate": 2000}
+
+    ok_a = main.AccountResult(
+        username="demo_user_a", login_success=True, sign_in_success=True,
+        points_before=55200, points_after=55700, points_earned=500,
+    )
+    ok_b = main.AccountResult(
+        username="demo_user_b", login_success=True, sign_in_success=True,
+        points_before=114700, points_after=115200, points_earned=500,
+    )
+
+    # 全成功：标题带计数，正文三行内，且不再有 ASCII 分隔线
+    report = main.generate_summary_report([ok_a, ok_b], config, 492)
+    assert main.build_notify_title([ok_a, ok_b]) == "✅ 雨云签到 全部成功（2/2）"
+    assert report.startswith("**雨云签到 · ")
+    assert "✅ 2/2 成功 ｜ +1000 积分（≈0.50 元） ｜ 耗时 8分12秒" in report
+    assert "- ✅ **demo_user_a**：55200 → 55700（+500）" in report
+    assert "- ✅ **demo_user_b**：114700 → 115200（+500）" in report
+    assert "=" * 10 not in report
+
+    # 部分失败：绑定前置条件直接显示简短原因，并带当前积分
+    bound = main.AccountResult(
+        username="demo_user_b", login_success=True, sign_in_success=False,
+        points_after=114700, error_msg=main.SIGN_BINDING_FAIL_MSG,
+        binding_required=True,
+    )
+    report = main.generate_summary_report([ok_a, bound], config, 543)
+    assert main.build_notify_title([ok_a, bound]) == "⚠️ 雨云签到 部分失败（1/2）"
+    assert "⚠️ 1/2 成功 ｜ +500 积分（≈0.25 元） ｜ 耗时 9分03秒" in report
+    assert "- ❌ **demo_user_b**：未绑定手机号/微信（当前 114700）" in report
+
+    # 登录失败与签到失败要区分
+    login_fail = main.AccountResult(
+        username="x", login_success=False, error_msg="账号或密码错误",
+    )
+    assert "登录失败：账号或密码错误" in main.generate_summary_report([login_fail], config)
+    sign_fail = main.AccountResult(
+        username="y", login_success=True,
+        error_msg="未能确认签到结果（人机验证超时或提交失败）",
+    )
+    assert "签到失败：未能确认签到结果" in main.generate_summary_report([sign_fail], config)
+
+    # 多行错误只取首行，超长错误截断加省略号
+    multiline = main.AccountResult(
+        username="z", login_success=True, error_msg="第一行错误\n第二行堆栈\n第三行",
+    )
+    line = [l for l in main.generate_summary_report([multiline], config).splitlines()
+            if l.startswith("- ❌")][0]
+    assert "第一行错误" in line and "第二行" not in line
+    huge = main.AccountResult(username="w", login_success=True, error_msg="错" * 200)
+    line = [l for l in main.generate_summary_report([huge], config).splitlines()
+            if l.startswith("- ❌")][0]
+    assert line.endswith("…") and len(line) < 140, line
+
+    # 自动续费仅在启用时追加缩进子行
+    renew = main.AccountResult(
+        username="r", login_success=True, sign_in_success=True,
+        auto_renew_enabled=True, renew_summary="续费: 1台成功, 0台跳过, 0台失败",
+    )
+    assert "  - 🔄 续费: 1台成功, 0台跳过, 0台失败" in main.generate_summary_report([renew], config)
+
+    # 0 账号与全失败边界
+    assert main.build_notify_title([]) == "❌ 雨云签到 未解析到账号"
+    assert "未解析到任何账号" in main.generate_summary_report([], config)
+    assert main.build_notify_title([login_fail]) == "❌ 雨云签到 全部失败（0/1）"
+
+    # 不足一分钟只显示秒
+    assert "耗时 42秒" in main.generate_summary_report([ok_a], config, 42)
+
+
 def test_try_restore_session():
     """Cookie 缓存探测：既不能被 SPA 瞬时跳登录页骗过，也不能放过真失效。"""
     main = _load_main_module()
@@ -921,6 +994,8 @@ def main():
         print("wait sign result timeout: ok")
         test_wait_sign_result_binding_required()
         print("wait sign result binding required: ok")
+        test_generate_summary_report()
+        print("generate summary report: ok")
         test_solve_cap_captcha()
         print("solve cap captcha: ok")
     print("ALL_TESTS_PASSED")
