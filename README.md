@@ -27,7 +27,7 @@
 | [尚香书苑签到](sxsy45_checkin/README.md) | Discuz sx_signin 签到，域名自动发现 | `task sxsy45_checkin/sxsy45_checkin.py` |
 | [维咔VikACG签到](vikacg_checkin/README.md) | 钱包签到领积分，JWT 双 token 自动续期 | `task vikacg_checkin/vikacg_checkin.py` |
 | [芯幻签到](xhcyv_checkin/README.md) | ACG 社区签到，JWT 缓存 + 验证码识别 | `task xhcyv_checkin/xhcyv_checkin.py` |
-| [百度网盘签到](baiduwangpan_checkin/README.md) | 网页端成长值 + App 金币任务中心 | `task baiduwangpan_checkin/baiduwangpan_checkin.py` |
+| [百度网盘签到](baiduwangpan_checkin/README.md) | 网页端成长值 + App 金币任务中心/任务系统 | `task baiduwangpan_checkin/baiduwangpan_checkin.py` |
 | [夸克网盘签到](quark_checkin/README.md) | 移动端签名参数签到领空间 | `task quark_checkin/quark_checkin.py` |
 | [MiniMax Code 签到](minimax_checkin/README.md) | 每日 400 积分，自带 OAuth device flow | `task minimax_checkin/minimax_checkin.py` |
 | [Breeze 积分签到](breeze_checkin/README.md) | BreezeBlue 每日免费积分，多账号 Cookie | `task breeze_checkin/breeze_checkin.py` |

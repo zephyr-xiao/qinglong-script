@@ -795,21 +795,20 @@ class MeasurementWarningTest(unittest.TestCase):
 
 class CliArgsTest(unittest.TestCase):
     def test_defaults(self):
-        self.assertEqual(mod.parse_args(["prog"]), (False, False, None, None, False))
+        self.assertEqual(mod.parse_args(["prog"]), (False, False, None, None))
 
     def test_probe_and_check(self):
         self.assertTrue(mod.parse_args(["prog", "--probe"])[0])
         self.assertTrue(mod.parse_args(["prog", "--check"])[1])
-        self.assertTrue(mod.parse_args(["prog", "--probe-act"])[4])
 
     def test_try_type_space_and_equals(self):
         self.assertEqual(
             mod.parse_args(["prog", "--try-type", "84"]),
-            (False, False, "84", None, False),
+            (False, False, "84", None),
         )
         self.assertEqual(
             mod.parse_args(["prog", "--try-type=84", "--source=taskcenter"]),
-            (False, False, "84", "taskcenter", False),
+            (False, False, "84", "taskcenter"),
         )
 
     def test_try_type_from_env(self):
@@ -918,81 +917,193 @@ class GrowthPageTaskTest(unittest.TestCase):
         self.assertEqual(saved, ["g13", "g70"])
 
 
-class ActTaskTest(unittest.TestCase):
+class _StubClient(object):
+    cuid = "dev1"
+
+
+class AppTaskTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(mod, "sleep_between")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _config(self):
         config = mod.load_config()
         config["cookie"] = "BDUSS=test"
         return config
 
-    def test_task_type_from_extra(self):
+    def test_task_extra_parsing(self):
         self.assertEqual(
-            mod.act_task_type({"task_extra": '{"task_type":13}'}), 13
+            mod.task_extra_of({"task_extra": '{"task_need_num":3}'})["task_need_num"],
+            3,
         )
         self.assertEqual(
-            mod.act_task_type({"task_extra": {"task_type": 70}}), 70
+            mod.task_extra_of({"task_extra": {"task_need_num": 3}}),
+            {"task_need_num": 3},
         )
-        self.assertEqual(mod.act_task_type({"task_extra": "not json"}), 0)
-        # 顶层有 task_type 时兜底
-        self.assertEqual(mod.act_task_type({"task_type": 13}), 13)
+        self.assertEqual(mod.task_extra_of({"task_extra": "not json"}), {})
 
-    def test_sign_token_has_no_salt(self):
-        # App 端签名是 md5(task_id_uk_rand_time)，与 PC 端相比少一个 SALT
-        params = mod.act_task_params(
-            None, "uk1", {"task_id_str": "a1"}, self._config()
+    def test_list_params_have_full_client_info(self):
+        config = self._config()
+        params = mod.app_task_list_params(_StubClient(), config)
+        self.assertEqual(params["task_from"], mod.APP_NSR_TASK_FROM)
+        self.assertEqual(params["cuid"], "dev1")
+        self.assertEqual(params["devuid"], "dev1")
+        self.assertEqual(params["clienttype"], "1")
+        self.assertEqual(params["version"], config["app_version"])
+        self.assertEqual(params["ver"], config["app_version"])
+        self.assertEqual(params["channel"], config["app_channel"])
+        self.assertEqual(params["app"], "android")
+
+    def test_task_params_sign_and_client_info(self):
+        config = self._config()
+        params = mod.app_task_params(
+            _StubClient(), "uk1",
+            {"task_id_str": "a1", "task_from": "task_sys_daily"},
+            config, "receive_award",
         )
         expected = hashlib.md5((
-            "a1_uk1_%s_%s" % (params["rand"], params["time"])
+            "a1_uk1_%s_%s_%s" % (
+                params["rand"], params["time"], mod.TASK_SIGN_SALT
+            )
         ).encode("utf-8")).hexdigest()
         self.assertEqual(params["token"], expected)
-        self.assertEqual(params["task_from"], "netdisk_activity")
-        self.assertEqual(params["clienttype"], "110")
-        self.assertNotIn("app_id", params)
+        self.assertEqual(params["clienttype"], "1")
+        self.assertEqual(params["devuid"], "dev1")
+        self.assertEqual(params["cuid"], "dev1")
+        self.assertEqual(params["version"], config["app_version"])
+        self.assertEqual(params["channel"], config["app_channel"])
+        self.assertEqual(params["action"], "receive_award")
 
     def test_missing_task_id_raises(self):
         with self.assertRaises(mod.BaiduError):
-            mod.act_task_params(None, "uk1", {}, self._config())
+            mod.app_task_params(_StubClient(), "uk1", {}, self._config())
 
-    def test_flatten_dedupes(self):
-        groups = {
-            "new_all": [{"task_id_str": "a"}, {"task_id_str": "b"}],
-            "daily": [{"task_id_str": "b"}, {"task_id_str": "c"}],
-        }
-        ids = [mod.task_id_of(task) for task in mod.flatten_act_tasks(groups)]
-        self.assertEqual(ids, ["a", "b", "c"])
+    def test_finish_reports_then_claims(self):
+        task = {"task_id_str": "t1", "task_name": "看广告", "task_type": "70",
+                "task_from": "task_sys_daily", "task_status": 0,
+                "task_score": 5, "task_reward_num": 1}
+        client = FakeClient({
+            mod.API_TASK_SAVE: [
+                {"errno": 0, "result": {"taskStatus": 6, "addScore": 5}},
+                {"errno": 0, "result": {"taskStatus": 1, "addScore": 6,
+                                        "finishCount": 1, "limitCount": 1}},
+            ],
+        })
+        result = mod.finish_app_task(client, "uk1", task, self._config())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["claimed"], 1)
+        self.assertEqual(result["score"], 6)
+        self.assertEqual(result["status_after"], 1)
+        saves = [call[1] for call in client.calls
+                 if call[0] == mod.API_TASK_SAVE]
+        self.assertEqual(len(saves), 2)
+        self.assertNotIn("action", saves[0])
+        self.assertEqual(saves[1]["action"], "receive_award")
 
-    def test_type_set(self):
-        self.assertEqual(mod.type_set("13,70", (1,)), {13, 70})
-        self.assertEqual(mod.type_set("13 70", (1,)), {13, 70})
-        self.assertEqual(mod.type_set("", (13, 70)), {13, 70})
-        self.assertEqual(mod.type_set("abc", (13,)), {13})
+    def test_wait_task_claims_only(self):
+        task = {"task_id_str": "t2", "task_name": "去美团", "task_type": "84",
+                "task_from": "task_sys_daily", "task_status": 6,
+                "task_score": 20, "task_reward_num": 2}
+        client = FakeClient({
+            mod.API_TASK_SAVE: [
+                {"errno": 0, "result": {"taskStatus": 1, "addScore": 22,
+                                        "finishCount": 1, "limitCount": 1}},
+            ],
+        })
+        result = mod.finish_app_task(client, "uk1", task, self._config())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["score"], 22)
+        saves = [call[1] for call in client.calls
+                 if call[0] == mod.API_TASK_SAVE]
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(saves[0]["action"], "receive_award")
 
-    def test_run_completes_whitelisted_only(self):
+    def test_repeatable_task_loops_until_limit(self):
+        task = {"task_id_str": "t3", "task_name": "观看广告视频",
+                "task_type": "70", "task_from": "task_sys_daily",
+                "task_status": 0, "task_score": 5, "task_reward_num": 1,
+                "task_count_max": 3, "task_finish_count": 0}
+        client = FakeClient({
+            mod.API_TASK_SAVE: [
+                {"errno": 0, "result": {"taskStatus": 6, "addScore": 5}},
+                {"errno": 0, "result": {"taskStatus": 0, "addScore": 6,
+                                        "finishCount": 1, "limitCount": 3}},
+                {"errno": 0, "result": {"taskStatus": 6, "addScore": 5}},
+                {"errno": 0, "result": {"taskStatus": 0, "addScore": 6,
+                                        "finishCount": 2, "limitCount": 3}},
+                {"errno": 0, "result": {"taskStatus": 6, "addScore": 5}},
+                {"errno": 0, "result": {"taskStatus": 0, "addScore": 6,
+                                        "finishCount": 3, "limitCount": 3}},
+            ],
+        })
+        result = mod.finish_app_task(client, "uk1", task, self._config())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["claimed"], 3)
+        self.assertEqual(result["score"], 18)
+        saves = [call[1] for call in client.calls
+                 if call[0] == mod.API_TASK_SAVE]
+        self.assertEqual(len(saves), 6)
+        self.assertEqual(
+            [save.get("action") for save in saves],
+            [None, "receive_award", None, "receive_award", None, "receive_award"],
+        )
+
+    def test_progress_task_reports_remaining_times(self):
+        task = {"task_id_str": "t4", "task_name": "去玩游戏合成3次",
+                "task_type": "13", "task_from": "task_sys_daily",
+                "task_status": 0, "task_score": 5, "task_reward_num": 1,
+                "task_has_finish_num": 1,
+                "task_extra": '{"task_need_num":"3"}'}
+        client = FakeClient({
+            mod.API_TASK_SAVE: [
+                {"errno": 0, "result": {"taskStatus": 0, "addScore": 5}},
+                {"errno": 0, "result": {"taskStatus": 6, "addScore": 5}},
+                {"errno": 0, "result": {"taskStatus": 1, "addScore": 6,
+                                        "finishCount": 1, "limitCount": 1}},
+            ],
+        })
+        result = mod.finish_app_task(client, "uk1", task, self._config())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["claimed"], 1)
+        self.assertEqual(result["score"], 6)
+        saves = [call[1] for call in client.calls
+                 if call[0] == mod.API_TASK_SAVE]
+        self.assertEqual(len(saves), 3)
+        self.assertEqual(saves[-1].get("action"), "receive_award")
+
+    def test_run_completes_and_skips(self):
         config = self._config()
         config["modules"] = {key: False for key in config["modules"]}
-        config["modules"]["act"] = True
-        groups = {
-            "new_all": [
-                {"task_id_str": "a13", "task_name": "浏览", "task_status": 0,
-                 "task_extra": '{"task_type":13}', "task_score": 4},
-                {"task_id_str": "a84", "task_name": "去美团", "task_status": 0,
-                 "task_extra": '{"task_type":84}', "task_score": 20},
-            ],
-            "daily": [
-                {"task_id_str": "a70", "task_name": "看广告", "task_status": 0,
-                 "task_extra": '{"task_type":70}', "task_score": 5},
-                {"task_id_str": "adone", "task_name": "已做", "task_status": 1,
-                 "task_extra": '{"task_type":13}', "task_score": 4},
-            ],
-        }
+        config["modules"]["app_tasks"] = True
+        tasks = [
+            {"task_id_str": "a1", "task_name": "观看广告视频",
+             "task_type": "70", "task_status": 0, "task_from": "task_sys_daily",
+             "task_score": 5, "task_reward_num": 1},
+            {"task_id_str": "a114", "task_name": "购svip年卡",
+             "task_type": "114", "task_status": 0, "task_from": "task_sys_growth",
+             "task_score": 90, "task_reward_num": 9},
+            {"task_id_str": "a123", "task_name": "邀请一名新用户好友",
+             "task_type": "123", "task_status": 0, "task_from": "task_sys_daily",
+             "task_score": 200, "task_reward_num": 20},
+            {"task_id_str": "a171", "task_name": "打卡AI功能30天赢750积分",
+             "task_type": "171", "task_status": 0, "task_from": "task_sys_badge",
+             "task_score": 0, "task_reward_num": 0},
+            {"task_id_str": "adone", "task_name": "去美团刷视频赚20元",
+             "task_type": "84", "task_status": 1, "task_from": "task_sys_daily",
+             "task_score": 20, "task_reward_num": 2},
+        ]
         client = FakeClient({
             mod.API_LOGIN: [{"errno": 0,
                              "login_info": {"uk": 42, "username": "张三"}}],
             mod.API_GROWTH: [{"errno": 0, "level_info": {"current_value": 100}}],
-            mod.API_ACT_TASKLIST: [
-                {"errno": 0, "data": {"isQuotaReach": False, **groups}},
+            mod.API_APP_TASKLIST_NSR: [
+                {"errno": 0, "result": {"list": tasks}},
             ],
             mod.API_TASK_SAVE: [
-                {"errno": 0, "result": {"taskStatus": 1, "addScore": 4}},
+                {"errno": 0, "result": {"taskStatus": 6, "addScore": 5}},
+                {"errno": 0, "result": {"taskStatus": 1, "addScore": 6,
+                                        "finishCount": 1, "limitCount": 1}},
             ],
         })
         with mock.patch.object(mod, "BaiduClient", return_value=client), \
@@ -1001,26 +1112,33 @@ class ActTaskTest(unittest.TestCase):
             report = mod.run_account("BDUSS=test", 1, config)
 
         step = report["steps"][0]
-        self.assertEqual(step["key"], "act")
-        self.assertEqual(step["stats"]["found"], 4)
+        self.assertEqual(step["key"], "app_tasks")
+        self.assertEqual(step["stats"]["found"], 5)
         self.assertEqual(step["stats"]["done"], 1)
-        self.assertEqual(step["stats"]["completed"], 2)
-        self.assertEqual(step["stats"]["skipped"], 1)
+        self.assertEqual(step["stats"]["completed"], 1)
+        self.assertEqual(step["stats"]["skipped"], 3)
+        self.assertEqual(step["stats"]["failed"], 0)
         saved = [call[1]["task_id"] for call in client.calls
                  if call[0] == mod.API_TASK_SAVE]
-        self.assertEqual(saved, ["a13", "a70"])
+        self.assertEqual(saved, ["a1", "a1"])
+        list_calls = [call[1] for call in client.calls
+                      if call[0] == mod.API_APP_TASKLIST_NSR]
+        self.assertEqual(len(list_calls), 1)
+        self.assertEqual(list_calls[0]["devuid"], "cuid-test")
+        self.assertEqual(list_calls[0]["clienttype"], "1")
+        self.assertEqual(list_calls[0]["task_from"], mod.APP_NSR_TASK_FROM)
         self.assertTrue(report["ok"])
 
     def test_list_failure_is_warning_not_failure(self):
-        # 接口还没校准时拉不到列表，不能把账号判成异常
+        # 拉不到任务列表只记警告，不能把账号判成异常
         config = self._config()
         config["modules"] = {key: False for key in config["modules"]}
-        config["modules"]["act"] = True
+        config["modules"]["app_tasks"] = True
         client = FakeClient({
             mod.API_LOGIN: [{"errno": 0,
                              "login_info": {"uk": 42, "username": "张三"}}],
             mod.API_GROWTH: [{"errno": 0, "level_info": {"current_value": 100}}],
-            mod.API_ACT_TASKLIST: [{"errno": 1011}],
+            mod.API_APP_TASKLIST_NSR: [{"errno": 1011}],
         })
         with mock.patch.object(mod, "BaiduClient", return_value=client), \
                 mock.patch.object(mod, "resolve_cuid", return_value="dev"), \

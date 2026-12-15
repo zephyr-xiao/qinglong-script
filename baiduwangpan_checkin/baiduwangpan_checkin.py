@@ -90,33 +90,19 @@ API_TASK_SAVE = "/api/taskscore/tasksave"
 API_POINTS_TASK_LIST = "/coins/center/tasklist"
 API_POINTS_BALANCE = "/coins/points/balance"
 
-# --- App「赚积分」页：与上面的 task_sys_* 是两套不同接口
-API_ACT_TASKLIST = "/act/task/tasklist"
-ACT_TASK_FROM = "netdisk_activity"
-# 活动 ID 来自 App 页面 URL 的 id 参数，可由 BAIDU_ACT_ID 覆盖
-DEFAULT_ACT_ID = "987141565000"
-ACT_VERSION = "10.0.154"
-# /act/* 这组接口会校验 Referer，必须伪装成活动页请求
-ACT_REFERER_TEMPLATE = (
-    "https://pan.baidu.com/lifeactivity/task/mainpage?id={act_id}&from=wodeicon"
+# --- App 任务系统（taskSystem 页）：/coins/taskcenter/tasklistnsr
+API_APP_TASKLIST_NSR = "/coins/taskcenter/tasklistnsr"
+# 带 badge 分类才与 App 任务系统页一致；7 个分类缺一不可
+APP_NSR_TASK_FROM = (
+    "task_sys_beginner task_sys_growth task_sys_daily task_sys_space "
+    "task_sys_badge task_sys_ai task_sys_function"
 )
-
-# App 任务中心的任务来源未知，探测时逐个试
-API_TASKCENTER_RECORD = "/act/v2/taskcenter/recordlist"
-ACT_TASK_FROM_CANDIDATES = (
-    "task_sys_ai",
-    "task_sys_ai_new",
-    "task_sys_ai_task",
-    "task_sys_svip",
-    "task_sys_growth_task",
-    "svip_task",
-    "netdisk_activity",
-    "svipday2606",
-)
-
-
-def act_referer(config):
-    return ACT_REFERER_TEMPLATE.format(act_id=config["act_id"])
+# App 端 tasksave 校验 clienttype/version/channel/devuid，缺了会报 40002
+APP_TASK_CLIENTTYPE = "1"
+APP_TASK_VERSION = "13.37.9"
+APP_TASK_CHANNEL = "vivo"
+# 不自动做：购买会员(114)、邀请新用户(123)；徽章任务(171/172)无金币奖励会自动跳过
+APP_TASK_SKIP_TYPES = {114, 123}
 
 # App 任务列表用的分类（沿用 cf-netdisk-signin 实测通过的 6 个）
 APP_TASK_FROM = (
@@ -198,16 +184,6 @@ def env_int(name, default):
         return default
 
 
-def type_set(raw, default):
-    """解析逗号分隔的 task_type 白名单。"""
-    values = set()
-    for part in (raw or "").replace(" ", ",").split(","):
-        part = part.strip()
-        if part.isdigit():
-            values.add(int(part))
-    return values or set(default)
-
-
 def load_config():
     """从环境变量读取全部配置；青龙只需配 BAIDU_COOKIE 一项即可跑。"""
     timeout = env_int("BAIDU_TIMEOUT", 15)
@@ -225,11 +201,10 @@ def load_config():
         # 青龙「运行」按钮不转发命令行参数，所以诊断开关也支持环境变量
         "try_type": (os.environ.get("BAIDU_TRY_TYPE") or "").strip(),
         "try_source": (os.environ.get("BAIDU_TRY_SOURCE") or "").strip(),
-        "act_id": (os.environ.get("BAIDU_ACT_ID") or "").strip() or DEFAULT_ACT_ID,
-        "act_version": (os.environ.get("BAIDU_ACT_VERSION") or "").strip() or ACT_VERSION,
-        "act_types": type_set(os.environ.get("BAIDU_ACT_TYPES"), (13, 70)),
-        "act_devuid": (os.environ.get("BAIDU_ACT_DEVID") or "").strip(),
-        "probe_act": env_bool("BAIDU_PROBE_ACT", False),
+        "app_version": (os.environ.get("BAIDU_APP_VERSION") or "").strip()
+        or APP_TASK_VERSION,
+        "app_channel": (os.environ.get("BAIDU_APP_CHANNEL") or "").strip()
+        or APP_TASK_CHANNEL,
         "modules": {
             "pc": env_bool("BAIDU_ENABLE_PC", True),
             "question": env_bool("BAIDU_ENABLE_QUESTION", True),
@@ -238,7 +213,11 @@ def load_config():
             "ads": env_bool("BAIDU_ENABLE_ADS", True),
             "taskcenter": env_bool("BAIDU_ENABLE_TASKCENTER", True),
             "points": env_bool("BAIDU_ENABLE_POINTS", True),
-            "act": env_bool("BAIDU_ENABLE_ACT", False),
+            # 兼容旧变量 BAIDU_ENABLE_ACT；新变量未设时默认开启
+            "app_tasks": env_bool(
+                "BAIDU_ENABLE_APP_TASKS",
+                env_bool("BAIDU_ENABLE_ACT", True),
+            ),
             "makeup": env_bool("BAIDU_ENABLE_MAKEUP", True),
         },
     }
@@ -989,22 +968,10 @@ def run_points(client, uk, report):
     return run_task_batch(client, uk, tasks, POINTS_TASK_TYPES, report=report)
 
 
-# ============================================================ App「赚积分」任务
+# ============================================================ App 任务系统（taskSystem）
 
-def act_task_type(task):
-    """App 任务把 task_type 藏在 task_extra 的 JSON 字符串里，顶层没有。"""
-    extra = task.get("task_extra")
-    if isinstance(extra, dict):
-        return as_int(extra.get("task_type"))
-    if isinstance(extra, str):
-        try:
-            return as_int(as_dict(json.loads(extra)).get("task_type"))
-        except ValueError:
-            return 0
-    return as_int(task.get("task_type"))
-
-
-def act_task_extra(task):
+def task_extra_of(task):
+    """task_extra 可能是 JSON 字符串，统一转成 dict。"""
     extra = task.get("task_extra")
     if isinstance(extra, dict):
         return extra
@@ -1016,123 +983,200 @@ def act_task_extra(task):
     return {}
 
 
-def act_list_params(client, config):
-    """App 任务列表的完整参数。
+def app_task_list_params(client, config):
+    """App 任务列表参数：设备号、客户端版本、渠道缺一不可。
 
-    JS 里给每个请求都注入了 clienttype/channel/rand/devuid/time/version/_t，
-    少任何一个都会返回 errno=1011。
+    少了 version/channel/clienttype 只会返回一部分任务（实测 16/41 条），
+    devuid 换成真实设备号才会带出 type=84 的外部任务（71 条）。
     """
     return {
-        "id": config["act_id"],
-        "task_from": ACT_TASK_FROM,
-        "clienttype": "1",
-        "channel": "android",
-        "version": config["act_version"],
-        "rand": str(random.randint(10 ** 9, 10 ** 10 - 1)),
-        "devuid": config["act_devuid"] or client.cuid,
+        "cuid": client.cuid,
+        "devuid": client.cuid,
+        "task_from": APP_NSR_TASK_FROM,
+        "version": config["app_version"],
+        "clienttype": APP_TASK_CLIENTTYPE,
+        "channel": config["app_channel"],
+        "app": "android",
+        "ver": config["app_version"],
         "time": str(int(time.time() * 1000)),
-        "_t": str(int(time.time())),
+        "rand": str(random.randint(10 ** 9, 10 ** 10 - 1)),
     }
 
 
-def get_act_task_groups(client, config):
-    """App 任务列表，按 new_all / fresh / daily 分组返回。"""
-    data = client.call(
-        API_ACT_TASKLIST, act_list_params(client, config),
-        referer=act_referer(config),
-    )
-    payload = as_dict(data.get("data"))
-    groups = {}
-    for key in ("new_all", "fresh", "daily"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            groups[key] = [item for item in value if isinstance(item, dict)]
-    return groups
+def get_app_tasks(client, config):
+    """App 任务系统页的完整任务列表。"""
+    data = client.call(API_APP_TASKLIST_NSR, app_task_list_params(client, config))
+    items = as_dict(data.get("result")).get("list") or []
+    return [item for item in items if isinstance(item, dict)]
 
 
-def flatten_act_tasks(groups):
-    """三个分组可能重复，按 task_id 去重后返回。"""
-    seen = {}
-    for key in ("new_all", "fresh", "daily"):
-        for task in groups.get(key) or []:
-            task_id = task_id_of(task)
-            if task_id and task_id not in seen:
-                seen[task_id] = task
-    return list(seen.values())
+def app_task_params(client, uk, task, config, action=""):
+    """App 任务 tasksave 的完整参数。
 
-
-def act_task_params(client, uk, task, config):
-    """App 端 tasksave 签名：md5(task_id_uk_rand_time)，**不带盐**。
-
-    与 PC 端 task_sign_params 的差别就是少一个 SALT，clienttype 也要写成 110。
+    签名与网页端一致（md5(task_id_uk_rand_time_盐)），但必须带 App 客户端信息：
+    devuid 用稳定设备号、clienttype=1，否则服务端返回 40002 user task does not exist。
     """
-    task_id = str(task.get("task_id_str") or task.get("task_id") or "")
-    if not task_id or not uk:
-        raise BaiduError("App 任务参数不完整（task_id/uk）")
+    task_id = task_id_of(task)
+    task_from = str(task.get("task_from") or "")
+    if not task_id or not task_from or not uk:
+        raise BaiduError("App 任务参数不完整（task_id/task_from/uk）")
     rand = str(random.randint(10 ** 9, 10 ** 10 - 1))
     stamp = str(int(time.time() * 1000))
     token = hashlib.md5(
-        ("%s_%s_%s_%s" % (task_id, uk, rand, stamp)).encode("utf-8")
+        ("%s_%s_%s_%s_%s" % (task_id, uk, rand, stamp, TASK_SIGN_SALT)).encode("utf-8")
     ).hexdigest()
-    return {
+    params = {
         "uk": uk,
         "task_id": task_id,
+        "task_from": task_from,
         "rand": rand,
         "time": stamp,
         "token": token,
-        "task_from": ACT_TASK_FROM,
-        "clienttype": "110",
-        "version": config["act_version"],
-        "channel": "android",
+        "cuid": client.cuid,
+        "devuid": client.cuid,
+        "version": config["app_version"],
+        "channel": config["app_channel"],
+        "app": "android",
+        "clienttype": APP_TASK_CLIENTTYPE,
+        "ver": config["app_version"],
+        "ua": config["ua"],
+        "hjs": "1",
     }
+    if action:
+        params["action"] = action
+    return params
 
 
-def finish_act_task(client, uk, task, config):
+def app_task_save(client, uk, task, config, action=""):
+    """发一次 tasksave，返回 result 字典。"""
+    data = client.call(
+        API_TASK_SAVE, app_task_params(client, uk, task, config, action)
+    )
+    return as_dict(data.get("result"))
+
+
+def finish_app_task(client, uk, task, config):
+    """完成一个 App 任务，支持待领奖、进度任务和可重复任务。
+
+    状态机：0 待完成 → 6 待领奖 → 1 已完成；
+    可重复任务（task_count_max>1）领奖后回到 0，finishCount 递增，需要再做；
+    进度任务（task_need_num>1）每上报一次进度 +1，达到次数才进入待领奖。
+    """
     result = {
         "task_id": task_id_of(task),
-        "task_type": act_task_type(task),
+        "task_type": as_int(task.get("task_type")),
         "task_name": str(task.get("task_name") or ""),
         "status_before": task_status(task),
         "status_after": task_status(task),
         "ok": False,
+        "claimed": 0,
         "score": 0,
         "error": "",
     }
-    if result["status_before"] == TASK_STATUS_DONE:
+    if not result["task_id"]:
+        result["error"] = "任务参数不完整"
+        return result
+    status = result["status_before"]
+    if status == TASK_STATUS_DONE:
         result["ok"] = True
         return result
+
+    extra = task_extra_of(task)
+    need = as_int(extra.get("task_need_num"))
+    limit = count_max(task)
+    if limit < 1:
+        limit = 1
+    # 每轮可重复任务需要「上报 + 领奖」两次循环；按上限截断，防止服务端异常时死循环
+    safety = min(limit, 30) * 2 + 4
+    finish_count = as_int(task.get("task_finish_count"))
+
     try:
-        resp = client.call(
-            API_TASK_SAVE, act_task_params(client, uk, task, config),
-            referer=act_referer(config),
-        )
-        payload = as_dict(resp.get("result"))
-        result["score"] = as_int(payload.get("addScore"))
-        result["status_after"] = as_int(payload.get("taskStatus")) or \
-            result["status_before"]
-        result["ok"] = True
+        for _ in range(safety):
+            if status == TASK_STATUS_DONE:
+                result["ok"] = True
+                break
+            if status == TASK_STATUS_WAIT:
+                payload = app_task_save(client, uk, task, config, "receive_award")
+                sleep_between(0.5, 1.0)
+                result["claimed"] += 1
+                result["score"] += as_int(payload.get("addScore"))
+                status = as_int(payload.get("taskStatus"))
+                finish_count = as_int(payload.get("finishCount")) or finish_count
+                limit = as_int(payload.get("limitCount")) or limit
+                if status == TASK_STATUS_DONE:
+                    result["ok"] = True
+                    break
+                if status == 0:
+                    # 可重复任务领奖后回到待完成；次数用尽才算完成
+                    if finish_count >= limit:
+                        result["ok"] = True
+                        break
+                    if limit > 1:
+                        continue
+                    result["error"] = "领奖后任务状态=0"
+                    break
+                if status == TASK_STATUS_WAIT:
+                    # 服务端仍停在待领奖（少见），再循环一次继续领
+                    continue
+                result["error"] = "领奖后任务状态=%s" % status
+                break
+            if status == 0:
+                # 进度任务按剩余次数上报；达到 need 时服务端会返回 WAIT
+                if need > 1:
+                    done_num = as_int(task.get("task_has_finish_num"))
+                    rounds = max(1, need - done_num)
+                else:
+                    rounds = 1
+                payload = {}
+                for _round in range(rounds):
+                    payload = app_task_save(client, uk, task, config)
+                    sleep_between(0.5, 1.0)
+                    status = as_int(payload.get("taskStatus"))
+                    if status in (TASK_STATUS_WAIT, TASK_STATUS_DONE):
+                        break
+                if status == TASK_STATUS_DONE:
+                    result["score"] += as_int(payload.get("addScore"))
+                    result["ok"] = True
+                    break
+                if status != TASK_STATUS_WAIT:
+                    result["error"] = "任务上报后状态=%s，未完成" % status
+                    break
+                continue
+            result["error"] = "未知任务状态=%s" % status
+            break
+        else:
+            result["error"] = "任务循环超过上限"
     except BaiduError as error:
         result["error"] = str(error)
+
+    result["status_after"] = status
+    if result["ok"]:
+        result["error"] = ""
     return result
 
 
-def run_act_tasks(client, uk, report, config):
-    """App「赚积分」页任务：只做白名单类型，其余跳过。"""
+def run_app_tasks(client, uk, report, config):
+    """App 任务系统页：完成所有有金币奖励的任务。
+
+    已验证 type 84（美团/京东等外部任务）直接调 tasksave 就能完成，无需真机；
+    付费购买(114)、邀请新用户(123) 跳过；0 奖励的徽章任务自动跳过。
+    """
     stats = {"found": 0, "done": 0, "completed": 0, "skipped": 0,
              "failed": 0, "score": 0}
-    groups = get_act_task_groups(client, config)
-    tasks = flatten_act_tasks(groups)
+    tasks = get_app_tasks(client, config)
     stats["found"] = len(tasks)
-    allowed = config["act_types"]
     for task in tasks:
+        task_type = as_int(task.get("task_type"))
         if task_status(task) == TASK_STATUS_DONE:
             stats["done"] += 1
             continue
-        task_type = act_task_type(task)
-        if task_type not in allowed:
+        if task_type in APP_TASK_SKIP_TYPES:
             stats["skipped"] += 1
             continue
-        result = finish_act_task(client, uk, task, config)
+        if as_int(task.get("task_score")) <= 0 and as_int(task.get("task_reward_num")) <= 0:
+            stats["skipped"] += 1
+            continue
+        result = finish_app_task(client, uk, task, config)
         if result["ok"]:
             stats["completed"] += 1
             stats["score"] += result["score"]
@@ -1152,16 +1196,10 @@ def fetch_task_list(client, source, config):
         return get_points_tasks(client)
     if source == "taskcenter":
         return get_taskcenter_tasks(client)
-    if source == "app":
-        data = client.call(API_APP_TASKLIST, {
-            "cuid": client.cuid, "task_from": APP_TASK_FROM,
-        })
-        items = as_dict(data.get("result")).get("list") or []
-        return [item for item in items if isinstance(item, dict)]
-    if source == "act":
-        return flatten_act_tasks(get_act_task_groups(client, config))
+    if source in ("app", "app_tasks", "act"):
+        return get_app_tasks(client, config)
     raise BaiduError(
-        "未知来源 %s（可选 points / taskcenter / app / act）" % source
+        "未知来源 %s（可选 points / taskcenter / app）" % source
     )
 
 
@@ -1188,14 +1226,17 @@ def try_task_type(cookie, index, config, task_type, source):
         print("💰 积分余额（操作前）：%s" % balance_before)
 
     tasks = fetch_task_list(client, source, config)
+    is_app_source = source in ("app", "app_tasks", "act")
 
     def type_of(item):
-        # App 任务类型在 task_extra 里，其它来源在顶层
-        return act_task_type(item) if source == "act" else as_int(item.get("task_type"))
+        # App 任务列表的 task_type 在顶层，兜底再读 task_extra
+        return as_int(item.get("task_type")) or as_int(
+            task_extra_of(item).get("task_type")
+        )
 
     def sign(target):
-        if source == "act":
-            return act_task_params(client, uk, target, config)
+        if is_app_source:
+            return app_task_params(client, uk, target, config)
         return task_sign_params(target, uk)
 
     same_type = [item for item in tasks if type_of(item) == task_type]
@@ -1223,8 +1264,8 @@ def try_task_type(cookie, index, config, task_type, source):
     reported = as_int(as_dict(raw.get("result")).get("taskStatus"))
     print("📊 响应自报 taskStatus=%s（1=已完成 6=待领奖）" % reported)
 
-    if reported == TASK_STATUS_WAIT and source != "act":
-        # App 端一条请求就该完成，不补领奖
+    if reported == TASK_STATUS_WAIT:
+        # 返回待领奖时补一次 receive_award（--try-type 只试一个任务）
         print("🎁 返回待领奖，补一次 receive_award ...")
         claim = client.raw(API_TASK_SAVE, dict(sign(target), action="receive_award"))
         print("📨 领奖响应：%s" % json.dumps(claim, ensure_ascii=False)[:600])
@@ -1356,7 +1397,7 @@ STEP_LABELS = {
     "ads": "成长值任务",
     "taskcenter": "任务中心",
     "points": "积分中心",
-    "act": "App任务",
+    "app_tasks": "App任务",
     "makeup": "补签广告",
 }
 
@@ -1457,6 +1498,26 @@ def run_account(cookie, index, config):
         step = record("awards", meter.step(lambda: claim_awards(client, report)))
         step["signin_days"] = report.get("signin_days")
 
+    # --- App 任务系统（taskSystem 页）：放在任务中心前，先完成/领取
+    if modules["app_tasks"]:
+        holder = {"stats": None, "error": ""}
+
+        def do_app_tasks():
+            try:
+                holder["stats"] = run_app_tasks(
+                    client, report["uk"], report, config
+                )
+            except BaiduError as error:
+                holder["error"] = str(error)
+                report["warnings"].append("App任务列表读取失败：%s" % error)
+                return "unavailable"
+            return "done" if holder["stats"]["failed"] == 0 else "failed"
+
+        step = record("app_tasks", meter.step(do_app_tasks))
+        step["stats"] = holder["stats"]
+        if holder["error"]:
+            step["message"] = holder["error"]
+
     # --- 成长值页任务（广告 + 已可自动完成的浏览类）
     if modules["ads"]:
         holder = {"stats": None}
@@ -1503,27 +1564,6 @@ def run_account(cookie, index, config):
         step["stats"] = holder["stats"]
         step["points_before"] = holder["before"]
         step["points_after"] = holder["after"]
-
-    # --- App「赚积分」任务（netdisk_activity，另一套接口）
-    if modules["act"]:
-        holder = {"stats": None, "error": ""}
-
-        def do_act():
-            try:
-                holder["stats"] = run_act_tasks(
-                    client, report["uk"], report, config
-                )
-            except BaiduError as error:
-                # 这套接口还在校准期，拉不到列表只记警告，不污染每日报告
-                holder["error"] = str(error)
-                report["warnings"].append("App任务列表读取失败：%s" % error)
-                return "unavailable"
-            return "done" if holder["stats"]["failed"] == 0 else "failed"
-
-        step = record("act", meter.step(do_act))
-        step["stats"] = holder["stats"]
-        if holder["error"]:
-            step["message"] = holder["error"]
 
     # --- 补签广告
     if modules["makeup"]:
@@ -1707,9 +1747,7 @@ def probe_account(cookie, index, config):
             ))
 
     def do_app_tasks():
-        data = client.raw(API_APP_TASKLIST, {
-            "cuid": client.cuid, "task_from": APP_TASK_FROM,
-        })
+        data = client.raw(API_APP_TASKLIST_NSR, app_task_list_params(client, config))
         items = as_dict(data.get("result")).get("list") or []
         out.append("  errno=%s result.list(%d)" % (data.get("errno"), len(items)))
         out.extend(summarize_task_list(items))
@@ -1766,54 +1804,11 @@ def probe_account(cookie, index, config):
                 ptype, data.get("errno"), data.get("balance"),
             ))
 
-    def do_act_tasks():
-        """App「赚积分」页的任务列表：与 task_sys_* 是另一套接口。"""
-        data = client.raw(
-            API_ACT_TASKLIST, act_list_params(client, config),
-            referer=act_referer(config),
-        )
-        out.append("  errno=%s errmsg=%s" % (
-            data.get("errno"),
-            data.get("errmsg") or data.get("show_msg") or "",
-        ))
-        payload = as_dict(data.get("data"))
-        if not payload:
-            out.append("  data=%r" % (data.get("data"),))
-            return
-        out.append("  isQuotaReach=%s" % payload.get("isQuotaReach"))
-        for key in ("new_all", "fresh", "daily"):
-            if key not in payload:
-                continue
-            items = payload.get(key) or []
-            out.append("  %s(%d):" % (key, len(items)))
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                parsed = {}
-                extra = item.get("task_extra")
-                if isinstance(extra, str):
-                    try:
-                        parsed = as_dict(json.loads(extra))
-                    except ValueError:
-                        parsed = {}
-                out.append(
-                    "    type=%s status=%s finish=%s score=%s id=%s "
-                    "name=%s need=%s url=%s" % (
-                        parsed.get("task_type"), item.get("task_status"),
-                        item.get("task_finish_count"), item.get("task_score"),
-                        task_id_of(item), item.get("task_name"),
-                        parsed.get("task_need_num"),
-                        str(parsed.get("task_start_url") or "")[:36],
-                    )
-                )
-            if items and isinstance(items[0], dict):
-                out.append("    字段: %s" % ",".join(sorted(items[0].keys())))
-
     section("1. 登录态 " + API_LOGIN.split("?")[0], do_login)
     section("2. 成长值 " + API_GROWTH.split("?")[0], do_growth)
     section("3. 每日答题 " + API_QUESTION.split("?")[0], do_question)
     section("4. App签到状态 " + API_APP_SIGNINLIST, do_app_state)
-    section("5. App任务列表 " + API_APP_TASKLIST, do_app_tasks)
+    section("5. App任务列表 " + API_APP_TASKLIST_NSR, do_app_tasks)
     section("6. 成长值页任务 " + API_TASK_LIST + "?task_from=" + GROWTH_TASK_FROM,
             do_growth_tasks)
     section("7. 任务中心 " + API_TASK_LIST + "?task_from=<7 分类>", do_center_tasks)
@@ -1821,8 +1816,6 @@ def probe_account(cookie, index, config):
             do_makeup_tasks)
     section("9. 积分中心任务 " + API_POINTS_TASK_LIST, do_points_tasks)
     section("10. 积分余额 " + API_POINTS_BALANCE, do_balance)
-    section("11. App赚积分任务 " + API_ACT_TASKLIST
-            + "?task_from=" + ACT_TASK_FROM, do_act_tasks)
 
     out.append("")
     out.append("cuid=%s（来自%s）" % (
@@ -1835,95 +1828,6 @@ def probe_account(cookie, index, config):
         out.append("")
         out.append("提示：errno=-6 表示 cookie 无效或已过期，请重新导出")
     return "\n".join(out), failures + invalid_cookie
-
-
-def probe_act_sources(cookie, index, config):
-    """--probe-act：找 App 任务中心的真实数据来源。
-
-    两路都是只读 GET：
-    A. 用多个候选 task_from 打 /api/taskscore/tasklist，看哪组能带出 AI/功能任务
-    B. 打 /act/v2/taskcenter/recordlist，从完成记录里反查真实 task_from
-    """
-    client = BaiduClient(
-        cookie, resolve_cuid(config, cookie), config["timeout"], config["ua"]
-    )
-    info = get_login_info(client)
-    uk = str(info.get("uk") or "")
-    print("👤 账号%d：%s  uk=%s" % (
-        index,
-        mask_name(str(info.get("username") or ""), config["privacy"]),
-        mask_name(uk, True),
-    ))
-
-    print("\n=== A. task_from 候选（%s）===" % API_TASK_LIST)
-    print("%-26s %-10s %s" % ("task_from", "结果", "前几条任务名"))
-    print("-" * 74)
-    for candidate in ACT_TASK_FROM_CANDIDATES:
-        params = {
-            "app_id": "250528",
-            "web": "1",
-            "clienttype": "0",
-            "channel": "chunlei",
-            "task_from": candidate,
-        }
-        params.update(device_params(client.cuid))
-        try:
-            data = client.raw(API_TASK_LIST, params)
-            items = as_dict(data.get("result")).get("list") or []
-            names = "、".join(
-                str(item.get("task_name"))
-                for item in items[:4] if isinstance(item, dict)
-            )
-            print("%-26s errno=%-5s %s" % (
-                candidate, data.get("errno"), names or "（空）",
-            ))
-        except BaiduError as error:
-            print("%-26s ERR       %s" % (candidate, str(error)[:48]))
-
-    print("\n=== B. 任务中心记录 %s ===" % API_TASKCENTER_RECORD)
-    for label, params in (("无参数", {}), ("带uk", {"uk": uk})):
-        try:
-            data = client.raw(API_TASKCENTER_RECORD, params)
-            print("  %-4s errno=%s  %s" % (
-                label, data.get("errno"),
-                json.dumps(data, ensure_ascii=False)[:400],
-            ))
-        except BaiduError as error:
-            print("  %-4s ERR %s" % (label, str(error)[:60]))
-
-    # task_from 是服务端枚举校验的，已知 7 个就是全集；
-    # 剩下唯一变量是 clienttype / web / channel（App 专属任务可能按端过滤）
-    print("\n=== C. clienttype/web/channel 变体 ===")
-    variants = [
-        ("ai  ct0 web1", "task_sys_ai", "0", "1", "chunlei"),
-        ("ai  ct1 web5", "task_sys_ai", "1", "5", "chunlei"),
-        ("ai  ct110 web5", "task_sys_ai", "110", "5", "chunlei"),
-        ("ai  ct1 web5 android", "task_sys_ai", "1", "5", "android"),
-        ("7类 ct1 web5", TASK_CENTER_FROM, "1", "5", "chunlei"),
-        ("7类 ct110 web5", TASK_CENTER_FROM, "110", "5", "chunlei"),
-    ]
-    for label, task_from, clienttype, web, channel in variants:
-        params = {
-            "app_id": "250528",
-            "web": web,
-            "clienttype": clienttype,
-            "channel": channel,
-            "task_from": task_from,
-        }
-        params.update(device_params(client.cuid))
-        try:
-            data = client.raw(API_TASK_LIST, params)
-            items = as_dict(data.get("result")).get("list") or []
-            names = "、".join(
-                str(item.get("task_name"))
-                for item in items[:6] if isinstance(item, dict)
-            )
-            print("%-20s errno=%-5s list=%-3d %s" % (
-                label, data.get("errno"), len(items), names or "（空）",
-            ))
-        except BaiduError as error:
-            print("%-20s ERR %s" % (label, str(error)[:48]))
-    return 0
 
 
 # ============================================================ 入口
@@ -2001,7 +1905,6 @@ def parse_args(argv):
     args = argv[1:]
     probe = "--probe" in args
     check = "--check" in args
-    probe_act = "--probe-act" in args
     try_type = None
     source = None
     for position, arg in enumerate(args):
@@ -2013,11 +1916,11 @@ def parse_args(argv):
             source = args[position + 1]
         elif arg.startswith("--source="):
             source = arg.split("=", 1)[1]
-    return probe, check, try_type, source, probe_act
+    return probe, check, try_type, source
 
 
 def main():
-    probe, check_only, try_type, source, probe_act = parse_args(sys.argv)
+    probe, check_only, try_type, source = parse_args(sys.argv)
 
     print("==== 百度网盘签到开始 - %s ====" %
           datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -2030,7 +1933,6 @@ def main():
         try_type_from_env = True
     if source is None:
         source = config["try_source"] or "points"
-    probe_act = probe_act or config["probe_act"]
     if not config["cookie"]:
         message = """❌ 未找到 BAIDU_COOKIE 环境变量
 
@@ -2046,7 +1948,7 @@ def main():
 
     cookies = split_cookies(config["cookie"])
     print("📝 共发现 %d 个账号" % len(cookies))
-    if not probe and not check_only and try_type is None and not probe_act:
+    if not probe and not check_only and try_type is None:
         enabled = [name for name, on in config["modules"].items() if on]
         if not enabled:
             message = "❌ 所有模块都已关闭，请检查 BAIDU_ENABLE_* 环境变量"
@@ -2096,16 +1998,6 @@ def main():
         if try_type_from_env:
             print("\n⚠️  诊断模式来自环境变量，请立刻到青龙删除 "
                   "BAIDU_TRY_TYPE / BAIDU_TRY_SOURCE，否则每天只会做这次试探、不签到")
-        return 1 if failures else 0
-
-    if probe_act:
-        failures = 0
-        for index, cookie in enumerate(cookies):
-            try:
-                probe_act_sources(cookie, index + 1, config)
-            except Exception as error:
-                failures += 1
-                print("❌ 账号%d 来源探测失败：%s" % (index + 1, error_text(error)))
         return 1 if failures else 0
 
     reports = []
