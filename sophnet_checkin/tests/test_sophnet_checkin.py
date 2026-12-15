@@ -73,10 +73,10 @@ def _welfare(tasks, earned=0):
             "tokenSummary": {"totalEarned": earned}}
 
 
-def _task(key, threshold, progress, completed=False, rewarded=False):
+def _task(key, threshold, progress, completed=False, rewarded=False, reward=1000):
     return {"taskKey": key, "taskType": "INTERACT", "threshold": threshold,
             "currentProgress": progress, "completed": completed,
-            "rewarded": rewarded, "rewardTokens": 1000}
+            "rewarded": rewarded, "rewardTokens": reward}
 
 
 class TestFillInteract(unittest.TestCase):
@@ -95,15 +95,17 @@ class TestFillInteract(unittest.TestCase):
         slp.assert_not_called()
 
     def test_reports_only_up_to_top_threshold(self):
-        before = [_task("interact_3min", 180, 0), _task("interact_10min", 600, 0),
-                  _task("interact_30min", 1800, 0)]
-        after = [_task("interact_3min", 180, 180, True, True),
-                 _task("interact_10min", 600, 600, True, True),
-                 _task("interact_30min", 1800, 1800, True, True)]
+        before = [_task("interact_3min", 180, 0, reward=30000),
+                  _task("interact_10min", 600, 0, reward=150000),
+                  _task("interact_30min", 1800, 0, reward=600000)]
+        after = [_task("interact_3min", 180, 180, True, True, reward=30000),
+                 _task("interact_10min", 600, 600, True, True, reward=150000),
+                 _task("interact_30min", 1800, 1800, True, True, reward=600000)]
         report_ret = ({"accepted": 1800, "todayTotal": 1800, "dailyLimit": 7200}, "")
+        # totalEarned 前后相同（结算口径不实时刷新）：到账金额必须来自任务 rewardTokens
         with mock.patch.object(sp, "_get_welfare",
-                               side_effect=[(_welfare(before, 0), ""),
-                                            (_welfare(after, 780000), "")]), \
+                               side_effect=[(_welfare(before, 45920000), ""),
+                                            (_welfare(after, 45920000), "")]), \
                 mock.patch.object(sp, "_report_interact", return_value=report_ret) as rep, \
                 mock.patch.object(sp, "_claim_task") as claim, \
                 mock.patch.object(sp.time, "sleep") as slp:
@@ -115,12 +117,12 @@ class TestFillInteract(unittest.TestCase):
         self.assertIn("780k", msg)
 
     def test_partial_progress_reports_remainder(self):
-        before = [_task("interact_3min", 180, 300, True, True),
-                  _task("interact_10min", 600, 300),
-                  _task("interact_30min", 1800, 300)]
-        after = [_task("interact_3min", 180, 180, True, True),
-                 _task("interact_10min", 600, 600, True, True),
-                 _task("interact_30min", 1800, 1800, True, True)]
+        before = [_task("interact_3min", 180, 300, True, True, reward=30000),
+                  _task("interact_10min", 600, 300, reward=150000),
+                  _task("interact_30min", 1800, 300, reward=600000)]
+        after = [_task("interact_3min", 180, 180, True, True, reward=30000),
+                 _task("interact_10min", 600, 600, True, True, reward=150000),
+                 _task("interact_30min", 1800, 1800, True, True, reward=600000)]
         report_ret = ({"accepted": 1500, "todayTotal": 1800, "dailyLimit": 7200}, "")
         with mock.patch.object(sp, "_get_welfare",
                                side_effect=[(_welfare(before, 0), ""),
@@ -128,8 +130,10 @@ class TestFillInteract(unittest.TestCase):
                 mock.patch.object(sp, "_report_interact", return_value=report_ret) as rep, \
                 mock.patch.object(sp, "_claim_task"), \
                 mock.patch.object(sp.time, "sleep"):
-            sp._fill_interact(object(), "tk", False)
+            msg = sp._fill_interact(object(), "tk", False)
         self.assertEqual(rep.call_args[0][2], 1500)
+        # 上报前已领取的 3min 档不重复计入，只算本次新领取的 10min + 30min
+        self.assertIn("750k", msg)
 
     def test_report_failure_returns_warning_without_raising(self):
         before = [_task("interact_3min", 180, 0)]
@@ -143,16 +147,16 @@ class TestFillInteract(unittest.TestCase):
 
     def test_claim_only_for_completed_unrewarded(self):
         """进度已达标但未发奖的任务才走兜底领取，领完要重新拉状态。"""
-        before = [_task("interact_3min", 180, 180, True, False),
-                  _task("interact_30min", 1800, 1800, False, False)]
-        need_claim = [_task("interact_3min", 180, 180, True, False),
-                      _task("interact_30min", 1800, 1800, True, False)]
-        final = [_task("interact_3min", 180, 180, True, True),
-                 _task("interact_30min", 1800, 1800, True, True)]
+        before = [_task("interact_3min", 180, 180, True, False, reward=30000),
+                  _task("interact_30min", 1800, 1800, False, False, reward=600000)]
+        need_claim = [_task("interact_3min", 180, 180, True, False, reward=30000),
+                      _task("interact_30min", 1800, 1800, True, False, reward=600000)]
+        final = [_task("interact_3min", 180, 180, True, True, reward=30000),
+                 _task("interact_30min", 1800, 1800, True, True, reward=600000)]
         with mock.patch.object(sp, "_get_welfare",
-                               side_effect=[(_welfare(before), ""),
-                                            (_welfare(need_claim), ""),
-                                            (_welfare(final, 630000), "")]), \
+                               side_effect=[(_welfare(before, 45920000), ""),
+                                            (_welfare(need_claim, 45920000), ""),
+                                            (_welfare(final, 45920000), "")]), \
                 mock.patch.object(sp, "_report_interact") as rep, \
                 mock.patch.object(sp, "_claim_task", return_value=(True, "")) as claim, \
                 mock.patch.object(sp.time, "sleep"):

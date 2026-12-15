@@ -403,7 +403,7 @@ def _fill_interact(session, access_token: str, debug: bool) -> str:
     # 实测 currentProgress == min(当日累计秒数, 阈值)，故未完成任务里的最大值即当日累计。
     target = max(int(t.get("threshold") or 0) for t in tasks)
     today_total = max(int(t.get("currentProgress") or 0) for t in tasks)
-    before_earned = int((welfare.get("tokenSummary") or {}).get("totalEarned") or 0)
+    before_rewarded = {t.get("taskKey") for t in tasks if t.get("rewarded")}
 
     reported = 0
     need = target - today_total
@@ -442,7 +442,10 @@ def _fill_interact(session, access_token: str, debug: bool) -> str:
     interact_tasks = [t for t in ((after.get("dailyTasks") or {}).get("tasks") or [])
                       if t.get("taskType") == TASK_TYPE_INTERACT]
     pending = len([t for t in interact_tasks if not t.get("rewarded")])
-    gained = int((after.get("tokenSummary") or {}).get("totalEarned") or 0) - before_earned
+    # tokenSummary.totalEarned 是结算口径，发奖后不会立即刷新，前后差值恒为 0；
+    # 到账金额按本次新变为已领取的任务 rewardTokens 累加
+    gained = sum(int(t.get("rewardTokens") or 0) for t in interact_tasks
+                 if t.get("rewarded") and t.get("taskKey") not in before_rewarded)
 
     if reported <= 0:
         if pending:
