@@ -793,6 +793,137 @@ class MeasurementWarningTest(unittest.TestCase):
         self.assertEqual(mod.claim_awards(client, report), "no_award_due")
 
 
+# ---------------------------------------------------------------- 成长值延迟入账
+
+class GrowthPendingTest(unittest.TestCase):
+    """current_value 对当天每日成长的入账有延迟，要按明细补计。"""
+
+    def test_settle_adds_pending_daily_growth(self):
+        today = mod.datetime.now().strftime("%Y-%m-%d")
+        client = FakeClient({
+            mod.API_GROWTH: [{
+                "errno": 0,
+                "level_info": {"current_value": 50648, "history_value": 50658},
+            }],
+            mod.API_GROWTH_LIST: [{
+                "error_code": 0,
+                "level_list_infos": [
+                    {"timestr": today + " 02:39:28", "title": "成长值奖励",
+                     "type": 1, "value": 5},
+                    {"timestr": today + " 01:00:00",
+                     "title": "会员成长体系会员每日成长", "type": 1, "value": 30},
+                ],
+            }],
+        })
+        value, pending = mod.settle_growth(client, 0)
+        self.assertEqual((value, pending), (50678, 30))
+
+    def test_settle_no_pending_when_already_credited(self):
+        # 已入账时 current_value 高于 history_value，不该再去翻明细
+        client = FakeClient({
+            mod.API_GROWTH: [{
+                "errno": 0,
+                "level_info": {"current_value": 50678, "history_value": 50658},
+            }],
+        })
+        value, pending = mod.settle_growth(client, 0)
+        self.assertEqual((value, pending), (50678, 0))
+
+    def test_settle_ignores_old_daily_record(self):
+        # 明细里只有昨天的每日成长时不能拿来补
+        client = FakeClient({
+            mod.API_GROWTH: [{
+                "errno": 0,
+                "level_info": {"current_value": 50648, "history_value": 50658},
+            }],
+            mod.API_GROWTH_LIST: [{
+                "error_code": 0,
+                "level_list_infos": [
+                    {"timestr": "2000-01-01 01:00:00",
+                     "title": "会员成长体系会员每日成长", "type": 1, "value": 30},
+                ],
+            }],
+        })
+        value, pending = mod.settle_growth(client, 0)
+        self.assertEqual((value, pending), (50648, 0))
+
+    def test_settle_keeps_fallback_when_value_invalid(self):
+        client = FakeClient({
+            mod.API_GROWTH: [{"errno": 0, "level_info": {"current_value": "bad"}}],
+        })
+        value, pending = mod.settle_growth(client, 50648)
+        self.assertEqual((value, pending), (50648, 0))
+
+    def test_run_account_reports_settled_growth(self):
+        # 复现 2026-12-17：读到的 50648 少算了当天每日成长 +30，应为 50678
+        config = mod.load_config()
+        config["cookie"] = "BDUSS=test"
+        config["modules"] = {key: False for key in config["modules"]}
+        config["modules"]["pc"] = True
+        today = mod.datetime.now().strftime("%Y-%m-%d")
+        client = FakeClient({
+            mod.API_LOGIN: [{"errno": 0,
+                             "login_info": {"uk": 42, "username": "张三"}}],
+            mod.API_GROWTH: [
+                {"errno": 0, "level_info": {"current_value": 50616,
+                                            "history_value": 50626}},
+                {"errno": 0, "level_info": {"current_value": 50648,
+                                            "history_value": 50658}},
+                {"errno": 0, "level_info": {"current_value": 50648,
+                                            "history_value": 50658}},
+            ],
+            mod.API_SIGNIN: [{"errno": 0}],
+            mod.API_GROWTH_LIST: [{
+                "error_code": 0,
+                "level_list_infos": [
+                    {"timestr": today + " 01:00:00",
+                     "title": "会员成长体系会员每日成长", "type": 1, "value": 30},
+                ],
+            }],
+        })
+        with mock.patch.object(mod, "BaiduClient", return_value=client), \
+                mock.patch.object(mod, "resolve_cuid", return_value="dev"):
+            report = mod.run_account("BDUSS=test", 1, config)
+
+        self.assertEqual(report["growth_before"], 50616)
+        self.assertEqual(report["growth_after"], 50678)
+        self.assertEqual(report["growth_delta"], 62)
+        self.assertEqual(report["growth_pending"], 30)
+        self.assertTrue(report["ok"])
+        title, content = mod.build_message(report)
+        self.assertIn("50616 → 50678（+62）", content)
+        self.assertIn("每日成长 +30", content)
+
+    def test_run_account_ledger_failure_only_warns(self):
+        config = mod.load_config()
+        config["cookie"] = "BDUSS=test"
+        config["modules"] = {key: False for key in config["modules"]}
+        config["modules"]["pc"] = True
+        client = FakeClient({
+            mod.API_LOGIN: [{"errno": 0,
+                             "login_info": {"uk": 42, "username": "张三"}}],
+            mod.API_GROWTH: [
+                {"errno": 0, "level_info": {"current_value": 50616,
+                                            "history_value": 50626}},
+                {"errno": 0, "level_info": {"current_value": 50648,
+                                            "history_value": 50658}},
+                {"errno": 0, "level_info": {"current_value": 50648,
+                                            "history_value": 50658}},
+            ],
+            mod.API_SIGNIN: [{"errno": 0}],
+            mod.API_GROWTH_LIST: [{"error_code": 400}],
+        })
+        with mock.patch.object(mod, "BaiduClient", return_value=client), \
+                mock.patch.object(mod, "resolve_cuid", return_value="dev"):
+            report = mod.run_account("BDUSS=test", 1, config)
+
+        self.assertEqual(report["growth_after"], 50648)
+        self.assertEqual(report["growth_delta"], 32)
+        self.assertNotIn("growth_pending", report)
+        self.assertTrue(report["ok"], "明细核对失败只记 warning，不影响成败")
+        self.assertTrue(any("入账核对失败" in item for item in report["warnings"]))
+
+
 class CliArgsTest(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(mod.parse_args(["prog"]), (False, False, None, None))

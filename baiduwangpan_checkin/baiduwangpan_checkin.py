@@ -71,6 +71,8 @@ DEFAULT_UA = (
 # --- A. 网页端会员成长值体系
 API_LOGIN = "/api/loginstatus?app_id=250528&web=5&clienttype=1&channel=chunlei"
 API_GROWTH = "/rest/2.0/membership/user?app_id=250528&web=5&method=query"
+# 成长值明细（limit 上限实测 50，超过返回 HTTP 400）
+API_GROWTH_LIST = "/rest/2.0/membership/level?app_id=250528&web=5&method=list"
 API_SIGNIN = "/rest/2.0/membership/level?app_id=250528&web=5&method=signin"
 API_QUESTION = "/act/v2/membergrowv2/getdailyquestion?app_id=250528&web=5"
 API_ANSWER = (
@@ -554,6 +556,49 @@ class GrowthMeter(object):
             "message": message,
             "warnings": warnings,
         }
+
+
+def pending_daily_growth(client):
+    """当天「会员成长体系会员每日成长」的明细值；没找到返回 0。"""
+    data = client.call(API_GROWTH_LIST, {"start": 0, "limit": 30})
+    records = data.get("level_list_infos")
+    if not isinstance(records, list):
+        return 0
+    today = datetime.now().strftime("%Y-%m-%d")
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        if as_int(item.get("type")) != 1:
+            continue
+        if "每日成长" not in str(item.get("title") or ""):
+            continue
+        if not str(item.get("timestr") or "").startswith(today):
+            continue
+        value = as_int(item.get("value"))
+        if value > 0:
+            return value
+    return 0
+
+
+def settle_growth(client, fallback):
+    """用最新 level_info 核对本轮成长值，返回 (成长值, 补计的延迟入账值)。
+
+    current_value 对当天「会员成长体系会员每日成长」的入账有延迟（实测几分钟
+    到几小时）：明细 01:00:00 就记了，current_value 却要晚些才加上。延迟期间
+    current_value 会低于 history_value（明细累计值），此时按当天明细的每日成长
+    记录补上差额，让展示值与明细一致。新读数无效时沿用 fallback。
+    """
+    data = client.call(API_GROWTH)
+    info = as_dict(data.get("level_info"))
+    current = info.get("current_value")
+    if isinstance(current, bool) or not isinstance(current, int) or current < 0:
+        return fallback, 0
+    history = info.get("history_value")
+    pending = 0
+    if (isinstance(history, int) and not isinstance(history, bool)
+            and current < history):
+        pending = pending_daily_growth(client)
+    return current + pending, pending
 
 
 # ============================================================ A. 网页端
@@ -1620,6 +1665,16 @@ def run_account(cookie, index, config):
     except Exception as error:
         report["growth_after"] = None
         report["warnings"].append("成长值回读失败：%s" % error_text(error))
+    if report["growth_after"] is not None:
+        try:
+            report["growth_after"], pending = settle_growth(
+                client, report["growth_after"]
+            )
+        except Exception as error:
+            report["warnings"].append("成长值入账核对失败：%s" % error_text(error))
+        else:
+            if pending:
+                report["growth_pending"] = pending
     if report["growth_after"] is not None and report["growth_before"] is not None:
         report["growth_delta"] = report["growth_after"] - report["growth_before"]
     else:
@@ -1677,6 +1732,10 @@ def build_message(report):
         ))
     else:
         lines.append("📈 本轮成长值 %s → %s（%+d）" % (before, after, delta or 0))
+    if report.get("growth_pending"):
+        lines.append(
+            "   （含每日成长 +%d 延迟入账，已按明细补计）" % report["growth_pending"]
+        )
     for error in report["errors"]:
         lines.append("❌ %s" % error)
     for warning in report.get("warnings") or []:
@@ -2062,6 +2121,9 @@ def main():
             "?" if report["growth_before"] is None else report["growth_before"],
             "?" if report["growth_after"] is None else report["growth_after"],
         ))
+        if report.get("growth_pending"):
+            print(LOG_PREFIX + "  （含每日成长 +%d 延迟入账，已按明细补计）"
+                  % report["growth_pending"])
         for warning in report.get("warnings") or []:
             print(LOG_PREFIX + "⚠️ %s" % warning)
 

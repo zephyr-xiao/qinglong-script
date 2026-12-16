@@ -57,6 +57,7 @@ task baiduwangpan_checkin/baiduwangpan_checkin.py
 - **Cookie 过期被 302 到登录页** → 脚本设置 `allow_redirects=False`，避免把登录页 HTML 误判成签到成功。
 - **成长值接口返回 `errno: null` + `error_code: 0`** → 实测如此，`null` 按「字段不存在」处理，不判格式异常。
 - **签到成功但成长值没涨** → 成长值只用于如实展示，不作成功判据（签到本身可能 +0）；测量失败只记 warning，不参与账号成败。
+- **成长值少算 30（每日成长延迟入账）** → `current_value` 对当天「会员成长体系会员每日成长」的入账有延迟：明细 01:00:00 就记了，`current_value` 要晚些（实测几分钟到几小时）才加上。延迟期间 `current_value` 会低于 `history_value`（明细累计值），脚本会用成长值明细接口（`method=list`）核对当天的每日成长记录并把差额补上，报告里注明「含每日成长 +30 延迟入账，已按明细补计」；明细核对失败只记 warning，不影响账号成败。
 - **App 任务 `tasksave` 返回 `40002 user task does not exist`** → 缺 App 客户端参数。必须带 `cuid`/`devuid`、`clienttype=1`、`version`、`channel`、`app=android`；脚本的 App 任务模块已带全。旧版把 `devuid` 写成随机数也会触发这个错误。
 - **任务列表返回 `35101 获取任务列表失败`** → 百度服务端短时失败或短时风控。任务列表类接口遇到 35101 会间隔 30s、60s 自动重试（共 3 次）；仍失败时 App签到 记为「接口不可用」、App任务 记警告并跳过，不把账号判成异常。
 - **任务列表只返回 16/38 条** → 参数不全或设备号不是真实 `devuid`。`task_from` 要含 `task_sys_badge` 等 7 个分类，且 `cuid`/`devuid` 用手机 App 的稳定设备号；填 `BAIDU_CUID` 后可返回 71 条（含美团/京东等外部任务）。
