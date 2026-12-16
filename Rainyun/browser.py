@@ -16,6 +16,7 @@
 因此本模块统一负责浏览器生命周期，main.py 只依赖 page/context 对象。
 """
 import atexit
+import math
 import os
 import random
 import re
@@ -254,13 +255,116 @@ def init_browser(config: dict) -> BrowserSession:
         raise
 
 
-def human_like_click(page, locator, timeout: int = 15000) -> None:
-    """带指针轨迹的点击，尽量贴近真人操作。
+# 最后一次发送给页面的指针坐标，用于让多次点击的轨迹保持连续
+_pointer_pos = None
 
-    Cap 会分析指针移动路径与点击方式，直接 locator.click() 的合成事件
-    没有移动过程，容易被判为脚本。这里先滚动到可见区，再分步移动鼠标，
-    最后落点点击。
+
+def _viewport_size(page):
+    """取视口尺寸（no_viewport 模式下即窗口内容区）。"""
+    try:
+        size = page.evaluate("() => [window.innerWidth, window.innerHeight]")
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            return float(size[0]), float(size[1])
+    except Exception:
+        pass
+    return 1280.0, 720.0
+
+
+def _clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def _pick_far_point(target_x, target_y, vw, vh, min_dist, max_dist):
+    """在视口内取一个距目标 min_dist~max_dist 的随机点，取不到返回 None。"""
+    margin = 12.0
+    for _ in range(16):
+        angle = random.uniform(0, math.tau)
+        dist = random.uniform(min_dist, max_dist)
+        px = target_x + math.cos(angle) * dist
+        py = target_y + math.sin(angle) * dist
+        if margin <= px <= vw - margin and margin <= py <= vh - margin:
+            return px, py
+    return None
+
+
+def _bezier_point(p0, p1, p2, p3, t):
+    mt = 1 - t
+    x = mt ** 3 * p0[0] + 3 * mt ** 2 * t * p1[0] + 3 * mt * t ** 2 * p2[0] + t ** 3 * p3[0]
+    y = mt ** 3 * p0[1] + 3 * mt ** 2 * t * p1[1] + 3 * mt * t ** 2 * p2[1] + t ** 3 * p3[1]
+    return x, y
+
+
+def human_mouse_move(page, start, end):
+    """沿弧形轨迹、缓入缓出地把指针从 start 移到 end。
+
+    为什么不用 page.mouse.move(..., steps=N)：那是直线线性插值，且事件在
+    极短时间内连续发出，Cap 的 behavior scoring 会把直线指针路径判成
+    automated（阈值 0.75）。这里按约 12-18ms 的采样间隔逐点发送 pointermove，
+    叠加贝塞尔弧度、缓入缓出速度曲线、法向微抖与接近目标时的轻微过冲回拉，
+    让轨迹形状与事件节奏接近真实鼠标。
     """
+    x0, y0 = start
+    x1, y1 = end
+    dx, dy = x1 - x0, y1 - y0
+    distance = math.hypot(dx, dy)
+    if distance < 1:
+        page.mouse.move(x1, y1)
+        return
+
+    # 真人移动速度约 550-1300 px/s；距离越远耗时越长，但封顶避免拖沓
+    duration = _clamp(distance / random.uniform(550, 1300), 0.22, 1.15)
+    steps = int(_clamp(duration / random.uniform(0.012, 0.018), 12, 95))
+
+    # 垂直于移动方向的弧度：真人手腕/手臂轨迹不会是一条直线
+    ux, uy = dx / distance, dy / distance
+    nx, ny = -uy, ux
+    bend = distance * random.uniform(0.06, 0.18) * random.choice((-1, 1))
+    c1 = (x0 + dx * random.uniform(0.2, 0.35) + nx * bend * random.uniform(0.7, 1.0),
+          y0 + dy * random.uniform(0.2, 0.35) + ny * bend * random.uniform(0.7, 1.0))
+    c2 = (x0 + dx * random.uniform(0.65, 0.8) + nx * bend * random.uniform(0.4, 0.8),
+          y0 + dy * random.uniform(0.65, 0.8) + ny * bend * random.uniform(0.4, 0.8))
+
+    overshoot = random.uniform(1.5, 4.0)
+    jitter_amp = _clamp(distance * 0.0035, 0.4, 1.6)
+    phase = random.uniform(0, math.tau)
+    step_delay = duration / steps
+
+    for index in range(1, steps + 1):
+        progress = index / steps
+        eased = progress * progress * (3 - 2 * progress)  # smoothstep：缓入缓出
+        x, y = _bezier_point((x0, y0), c1, c2, (x1, y1), eased)
+        # 法向微抖：两端收敛、中段最明显，两个不同频率的正弦叠加避免机械周期感
+        envelope = math.sin(eased * math.pi)
+        wobble = envelope * jitter_amp * (
+            math.sin(phase + index * 0.55) * 0.7
+            + math.sin(phase * 1.7 + index * 1.9) * 0.3
+        )
+        x += nx * wobble
+        y += ny * wobble
+        # 过冲：最后 12% 路程沿移动方向略微越过目标，再回拉到位
+        if progress > 0.88:
+            over = math.sin((progress - 0.88) / 0.12 * math.pi) * overshoot
+            x += ux * over
+            y += uy * over
+        page.mouse.move(x, y)
+        time.sleep(step_delay * random.uniform(0.75, 1.25))
+
+    # 停稳前的 1-2 次亚像素级微调，模拟手停在目标上
+    for _ in range(random.randint(1, 2)):
+        page.mouse.move(x1 + random.uniform(-1.0, 1.0), y1 + random.uniform(-1.0, 1.0))
+        time.sleep(random.uniform(0.015, 0.04))
+    page.mouse.move(x1, y1)
+
+
+def human_like_click(page, locator, timeout: int = 15000) -> None:
+    """带拟人指针轨迹的点击。
+
+    Cap 的 behavior scoring 会分析指针如何到达 widget 以及点击节奏，直线、
+    匀速、瞬间到位都会推高自动化分数。这里先滚到可见区，从视口内较远的
+    位置（必要时先做一个无目的游走）沿弧形轨迹移入，停顿后用带按压时长
+    的真实鼠标事件点击。
+    """
+    global _pointer_pos
     locator.scroll_into_view_if_needed(timeout=timeout)
     page.wait_for_timeout(random.randint(120, 300))
 
@@ -270,19 +374,30 @@ def human_like_click(page, locator, timeout: int = 15000) -> None:
         locator.click(timeout=timeout)
         return
 
-    target_x = box["x"] + box["width"] * random.uniform(0.4, 0.6)
-    target_y = box["y"] + box["height"] * random.uniform(0.4, 0.6)
+    target_x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
+    target_y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+    vw, vh = _viewport_size(page)
 
-    # 从附近位置分几段移入，制造可见轨迹
-    start_x = max(0, target_x + random.randint(-140, 140))
-    start_y = max(0, target_y + random.randint(-110, 110))
-    page.mouse.move(start_x, start_y)
-    page.wait_for_timeout(random.randint(80, 200))
+    if _pointer_pos is None:
+        _pointer_pos = (random.uniform(vw * 0.3, vw * 0.7), random.uniform(vh * 0.3, vh * 0.7))
+    current = _pointer_pos
 
-    steps = random.randint(6, 12)
-    page.mouse.move(target_x, target_y, steps=steps)
-    page.wait_for_timeout(random.randint(120, 280))
-    page.mouse.click(target_x, target_y)
+    # 离目标太近或大多数时候先做一次随机游走，制造一段自然接近轨迹
+    if math.hypot(target_x - current[0], target_y - current[1]) < 180 or random.random() < 0.75:
+        waypoint = _pick_far_point(target_x, target_y, vw, vh, 200, 460)
+        if waypoint:
+            human_mouse_move(page, current, waypoint)
+            time.sleep(random.uniform(0.08, 0.28))
+            current = waypoint
+
+    human_mouse_move(page, current, (target_x, target_y))
+    _pointer_pos = (target_x, target_y)
+
+    # 落点后停顿再按下；按下与抬起之间留真人常见的 55-125ms
+    time.sleep(random.uniform(0.08, 0.22))
+    page.mouse.down()
+    time.sleep(random.uniform(0.055, 0.125))
+    page.mouse.up()
 
 
 def attach_console_logger(page, sink: list) -> None:

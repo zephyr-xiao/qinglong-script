@@ -834,6 +834,14 @@ def solve_cap_captcha(ctx: RuntimeContext, dialog_timeout: float = 20.0,
     return "timeout"
 
 
+def _cap_redeem_rejected(ctx: RuntimeContext) -> bool:
+    """Cap 的 /redeem 返回 403 即服务端已拒绝本次验证，重试前不必空等超时。"""
+    for line in getattr(ctx, "net_logs", None) or []:
+        if "cap.rainyun.cn" in line and "/redeem" in line and line.split(" ", 1)[0] == "403":
+            return True
+    return False
+
+
 def wait_sign_result(ctx: RuntimeContext, result: AccountResult, timeout: float = 90.0,
                      quiet_seconds: float = 25.0) -> bool:
     """轮询签到结果，任一条件命中即判定成功。timeout 是包含静默期在内的总时长。
@@ -853,6 +861,11 @@ def wait_sign_result(ctx: RuntimeContext, result: AccountResult, timeout: float 
 
     last_status = ""
     while True:
+        # Cap 的 /redeem 被拒（403）说明本次验证已失败，继续等只会空转到超时
+        if _cap_redeem_rejected(ctx):
+            logger.warning("⚠️  Cap 人机验证被服务端拒绝（redeem 403），提前结束等待")
+            return False
+
         status_text = read_text(ctx, SIGN_MODAL_STATUS_CSS, 0.5)
         if status_text:
             last_status = status_text
@@ -953,10 +966,13 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
 
         logger.info("🖱️  点击签到卡片，打开签到弹窗")
         try:
-            card.click(timeout=10000)
+            human_like_click(ctx.page, card)
         except Exception:
-            # 卡片头可能被浮层遮挡，force 穿透遮罩再点
-            card.click(force=True, timeout=10000)
+            try:
+                card.click(timeout=10000)
+            except Exception:
+                # 卡片头可能被浮层遮挡，force 穿透遮罩再点
+                card.click(force=True, timeout=10000)
 
         # 先等弹窗容器出现再读标题：今日已签时弹窗不渲染奖励列表，
         # 直接等 rewards 会把「已签」误判成「弹窗没打开」
@@ -985,10 +1001,14 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
             return fail(f"签到弹窗内未找到奖励「{SIGN_REWARD_DEFAULT}」")
 
         # Cap 的 instrumentation 采集有前端硬编码 20 秒 finalize 超时，容器里
-        # 偶发跑不完（instr_timeout）。失败后重新点一次相当于重新发起挑战，
-        # 第二次通常能过——所以这里给两次机会。
-        max_attempts = 2
+        # 偶发跑不完（instr_timeout）；行为评分（behavior_automated）也有随机性。
+        # 失败后刷新页面重试相当于重新发起挑战，多给一次机会。
+        max_attempts = 3
         for attempt in range(1, max_attempts + 1):
+            # 清掉上一轮遗留的网络失败记录，避免旧 403 被误判成本轮 Cap 拒绝
+            net_logs = getattr(ctx, "net_logs", None)
+            if net_logs:
+                net_logs.clear()
             # 每轮重读按钮状态：重试前页面已刷新，旧状态不再可信
             btn_disabled = _is_element_disabled(reward_btn)
             try:
@@ -1038,7 +1058,7 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
 
             if attempt < max_attempts:
                 # 刷新页面重新拉挑战，避免复用已超时的 Cap 会话
-                logger.warning("⚠️  本次未成功，刷新页面后重试一次")
+                logger.warning("⚠️  本次未成功，刷新页面后重试")
                 try:
                     ctx.page.goto(EARN_URL, wait_until="domcontentloaded", timeout=45000)
                     inject_api_recorder(ctx.page)
@@ -1051,9 +1071,12 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
                         logger.info("📌 重试前检测到今日已签到")
                         return True
                     try:
-                        card.click(timeout=10000)
+                        human_like_click(ctx.page, card)
                     except Exception:
-                        card.click(force=True, timeout=10000)
+                        try:
+                            card.click(timeout=10000)
+                        except Exception:
+                            card.click(force=True, timeout=10000)
                     # 先等弹窗容器，再确认不是「今日已签到」
                     ctx.page.locator(SIGN_MODAL_CSS).first.wait_for(state="attached", timeout=10000)
                     retry_title = read_text(ctx, SIGN_MODAL_TITLE_CSS, 5)

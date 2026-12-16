@@ -21,14 +21,14 @@ task Rainyun/main.py
 1. 打开赚取积分页，定位「每日签到」卡片头；卡片显示「已完成」则直接判定今日已签（幂等，可重复运行）
 2. 点击卡片头打开签到弹窗，读取弹窗标题；显示「今日已签到」同样直接成功
 3. 在弹窗里按奖励名点击对应按钮，默认选 **500 积分**（`main.py` 的 `SIGN_REWARD_DEFAULT`）
-4. 点奖励后前端**不会直接提交**，而是先弹出独立的「人机验证」弹窗（Cap widget，open shadow DOM）。脚本自动点击弹窗里的复选框，触发 HashWX PoW + 浏览器行为采集；验证通过后弹窗自动关闭，前端才带 `cap_token` 提交签到接口。点中后静默 5 秒（没点中保留 25 秒）再轮询结果，**单次等待上限 90 秒**；未成功则刷新页面重试一次。单账号单次尝试最坏约 160 秒（等弹窗 20s + 等组件 10s + 等求解 45s + 轮询 90s）
+4. 点奖励后前端**不会直接提交**，而是先弹出独立的「人机验证」弹窗（Cap widget，open shadow DOM）。脚本自动点击弹窗里的复选框，触发 HashWX PoW + 浏览器行为采集；验证通过后弹窗自动关闭，前端才带 `cap_token` 提交签到接口。点中后静默 5 秒（没点中保留 25 秒）再轮询结果，**单次等待上限 90 秒**；若 `/redeem` 返回 403（行为/环境验证被拒）则立即结束本次等待，刷新页面重试，最多 3 次尝试。单账号单次尝试最坏约 160 秒（等弹窗 20s + 等组件 10s + 等求解 45s + 轮询 90s）
 5. 判定成功依据：弹窗状态出现「已领取」→ 卡片变「已完成」→ 积分比签到前增加（兜底）
 
-Cap 验证依赖真实浏览器环境。脚本用 **Xvfb + 有头 Chromium** 运行，**不注入任何指纹补丁**（Cap 会扫描 `navigator` 的自有属性与 `window` 上的 Playwright 标记，命中即判 `automated_browser`），`navigator.webdriver` 由启动参数 `--disable-blink-features=AutomationControlled` 处理，提交时用带轨迹的拟人鼠标点击。
+Cap 验证依赖真实浏览器环境。脚本用 **Xvfb + 有头 Chromium** 运行，**不注入任何指纹补丁**（Cap 会扫描 `navigator` 的自有属性与 `window` 上的 Playwright 标记，命中即判 `automated_browser`），`navigator.webdriver` 由启动参数 `--disable-blink-features=AutomationControlled` 处理。所有关键点击（签到卡片、奖励按钮、Cap 复选框）都走 `browser.human_like_click`：从视口远处沿贝塞尔弧线、缓入缓出地分点移动指针（约 12-18ms 一个 pointermove，带法向微抖与末尾过冲回拉），停顿后以带按压时长的真实鼠标事件点击，避免 `mouse.move(steps=N)` 的直线匀速轨迹触发 Cap 行为评分。
 
 > **不要注入 `stealth.min.js`**（默认已关闭，`use_stealth_js: false`）。Cap 的 instrumentation 会遍历 21 个原生函数校验 `[native code]` 标记，stealth 大量改写原型链会触发该校验，导致 `instr_timeout` 采集超时。实测：开启 stealth 时稳定超时，关闭后一次通过。
 
-**注意：雨云已在 Cap 上启用行为检测**（challenge 响应里含 `instrumentation` 挑战与 `behavior: true`，阈值 0.75），会采集指针移动与按键节奏。无头浏览器即使通过 PoW，仍可能因行为分不足被拒。若签到失败，日志会打出：
+**注意：雨云已在 Cap 上启用行为检测**（challenge 响应里含 `instrumentation` 挑战与 `behavior: true`，阈值 0.75），会采集指针如何到达 widget 与按键节奏。直线指针路径、匀速节奏、无移动的合成点击都会推高行为分，达到阈值时 `/redeem` 返回 `403 {"error":"Blocked by interaction checks","reason":"behavior_automated"}`（与 `Blocked by instrumentation` 的浏览器环境检查是两层不同的检查）。无头浏览器即使通过 PoW，仍可能因行为分不足被拒。若签到失败，日志会打出：
 
 - `🎯 选择奖励: ... (disabled=?, class=?)` —— 按钮是否可点
 - `🖱️ 点击人机验证复选框（触发 Cap PoW + 行为采集）` —— 第二层「人机验证」弹窗是否被点中
@@ -132,7 +132,8 @@ which Xvfb && ls /ql/data/.cache/ms-playwright/
 
 - **验证码识别率低** → 先看 `captcha_debug/<时间戳>/annotated.jpg` 与 `meta.json`，区分「检测框没找到图标」还是「匹配分数偏低」；可降低 `similarity_threshold`（如 0.3）或设 `captcha_retry_limit: -1`。注意这套点选验证码只用于**登录**，签到用的是 Cap PoW。
 - **签到失败且日志出现 `instr_blocked` / `automated_browser`** → Cap 判定浏览器是自动化环境。常见原因：在 `navigator` 上定义了自有属性（`webdriver`、`languages`、`hardwareConcurrency` 等）、`window` 上残留 Playwright 标记（`__pwInitScripts`）、Playwright 的 locale 覆盖导致主页面与 Worker 语言不一致（`worker_mismatch`）、固定 viewport 导致 `window.screen` 被伪装成视口尺寸（`viewport_override`）、或开启了 `use_stealth_js`。脚本默认不注入指纹补丁、不覆盖 locale、不使用固定 viewport，保持原生浏览器即可通过；`/redeem` 的响应体会打印在「网络失败请求」里，可直接看到服务端 reason。
-- **签到失败且日志出现 `instr_timeout` / `Instrumentation timed out`** → Cap 的浏览器行为采集有前端硬编码 20 秒超时。常见原因：① 开了 `use_stealth_js`（原型链改写触发原生校验）② 容器 CPU 太紧张。脚本已内置自动重试一次。
+- **签到失败且日志出现 `instr_timeout` / `Instrumentation timed out`** → Cap 的浏览器行为采集有前端硬编码 20 秒超时。常见原因：① 开了 `use_stealth_js`（原型链改写触发原生校验）② 容器 CPU 太紧张。脚本已内置最多 3 次尝试。
+- **签到失败且日志出现 `behavior_automated` / `Blocked by interaction checks`** → Cap 的行为评分（behavior scoring）判定指针交互像脚本。脚本已用弧形多点轨迹 + 缓入缓出 + 按压时长点击所有关键元素；若仍偶发被拒，多为评分在阈值附近随机波动，最多 3 次尝试通常能过（每次刷新页面重新发起挑战）。不要退回 `page.mouse.move(..., steps=N)` 或 `locator.click()` 的直线/合成点击。
 - **日志出现 `未捕获到签到提交请求`** → 先看前面有没有 `🖱️ 点击人机验证复选框`。没有的话是「人机验证」弹窗没被点中（选择器失效或弹窗未渲染）；有的话看 `📌/❌ Cap ...` 那行的 `data-state` 与文案判断 Cap 是超时还是被拒。
 - **签到报「未找到每日签到卡片」或「未找到奖励 500 积分」** → 雨云前端再次改版，页面选择器需要更新（`main.py` 顶部 `SIGN_*` 常量）。若日志里同时出现「登录态已失效（被重定向到登录页）」，则是缓存会话过期，脚本会自动完整登录并重试一次。
 - **签到报「账号未绑定手机号/微信」** → 雨云要求先绑定手机号与微信才能签到；未绑定时奖励按钮是 disabled，点击不会发提交请求。脚本识别到该前置条件后会直接失败并跳过重试，到雨云「账号设置 → 绑定邮箱&手机号 / 绑定微信&QQ」人工绑定即可（绑定手机 +1000、绑定微信 +2000 一次性积分）。

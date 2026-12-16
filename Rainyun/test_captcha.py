@@ -4,6 +4,7 @@
     python3 test_captcha.py
 """
 import json
+import math
 import os
 import sys
 import tempfile
@@ -611,6 +612,126 @@ def test_wait_sign_result_binding_required():
     assert elapsed < 8, elapsed
 
 
+def test_wait_sign_result_cap_rejected():
+    """Cap redeem 403 已出现时应立即结束等待，不能空转到超时。"""
+    main = _load_main_module()
+
+    ctx = type("Ctx", (), {
+        "page": FakePage(raises=True),
+        "config": {"points_to_cny_rate": 2000},
+        "net_logs": [
+            "403 POST https://cap.rainyun.cn/d70bd4ba88/redeem "
+            'body={"error":"Blocked by interaction checks","reason":"behavior_automated"}',
+        ],
+    })()
+    result = main.AccountResult(username="demo@example.com", points_before=0)
+
+    started = time.time()
+    ok = main.wait_sign_result(ctx, result, timeout=30, quiet_seconds=0)
+    elapsed = time.time() - started
+    assert ok is False
+    assert elapsed < 5, elapsed
+
+    # 非 Cap /redeem 的失败请求不能触发提前结束
+    ctx_other = type("Ctx", (), {
+        "page": FakePage(raises=True),
+        "config": {"points_to_cny_rate": 2000},
+        "net_logs": ["403 POST https://api.rainyun.com/user/reward/tasks"],
+    })()
+    assert main._cap_redeem_rejected(ctx_other) is False
+    assert main._cap_redeem_rejected(type("Ctx", (), {"net_logs": []})()) is False
+
+
+class FakeMouse:
+    """记录鼠标事件序列，供轨迹测试断言。"""
+
+    def __init__(self):
+        self.events = []
+
+    def move(self, x, y, steps=1):
+        self.events.append(("move", x, y, time.time()))
+
+    def down(self):
+        self.events.append(("down", time.time()))
+
+    def up(self):
+        self.events.append(("up", time.time()))
+
+    def click(self, x, y):
+        self.events.append(("click", x, y, time.time()))
+
+
+class FakeTrajectoryPage:
+    """只提供拟人点击所需的 page 接口。"""
+
+    def __init__(self):
+        self.mouse = FakeMouse()
+
+    def evaluate(self, script):
+        return [1280, 720]
+
+    def wait_for_timeout(self, ms):
+        return None
+
+
+class FakeBoxLocator:
+    """带固定 bounding_box 的 locator，不执行真实点击。"""
+
+    def __init__(self, box):
+        self._box = box
+        self.clicked = 0
+
+    def scroll_into_view_if_needed(self, timeout=None):
+        return None
+
+    def bounding_box(self):
+        return self._box
+
+    def click(self, timeout=None, force=False):
+        self.clicked += 1
+
+
+def test_human_like_click_trajectory():
+    """点击轨迹必须多点、带弧度、有真实间隔与按压时长，不能是直线瞬移。"""
+    import browser as browser_layer
+
+    box = {"x": 500, "y": 300, "width": 100, "height": 40}
+    page = FakeTrajectoryPage()
+    locator = FakeBoxLocator(box)
+    original = browser_layer._pointer_pos
+    browser_layer._pointer_pos = None
+    try:
+        started = time.time()
+        browser_layer.human_like_click(page, locator)
+        elapsed = time.time() - started
+    finally:
+        browser_layer._pointer_pos = original
+
+    moves = [e for e in page.mouse.events if e[0] == "move"]
+    downs = [e for e in page.mouse.events if e[0] == "down"]
+    ups = [e for e in page.mouse.events if e[0] == "up"]
+    assert len(moves) >= 15, len(moves)
+    assert len(downs) == 1 and len(ups) == 1
+    assert ups[0][1] - downs[0][1] >= 0.03, "按下与抬起之间要有真实按压时长"
+    assert locator.clicked == 0, "不能用 locator.click 合成点击"
+
+    last_x, last_y = moves[-1][1], moves[-1][2]
+    assert box["x"] <= last_x <= box["x"] + box["width"]
+    assert box["y"] <= last_y <= box["y"] + box["height"]
+
+    # 轨迹不能是直线：至少存在一个明显偏离首尾连线的中间点
+    start = (moves[0][1], moves[0][2])
+    end = (moves[-1][1], moves[-1][2])
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = math.hypot(dx, dy) or 1.0
+    max_dev = 0.0
+    for _tag, x, y, _ts in moves[1:-1]:
+        dev = abs((x - start[0]) * dy - (y - start[1]) * dx) / length
+        max_dev = max(max_dev, dev)
+    assert max_dev > 1.5, f"轨迹近似直线，最大偏移 {max_dev:.2f}px"
+    assert elapsed >= 0.3, elapsed
+
+
 def test_generate_summary_report():
     """通知排版：标题分级、单行账号摘要、失败原因截断、续费子行。"""
     main = _load_main_module()
@@ -994,6 +1115,10 @@ def main():
         print("wait sign result timeout: ok")
         test_wait_sign_result_binding_required()
         print("wait sign result binding required: ok")
+        test_wait_sign_result_cap_rejected()
+        print("wait sign result cap rejected: ok")
+        test_human_like_click_trajectory()
+        print("human like click trajectory: ok")
         test_generate_summary_report()
         print("generate summary report: ok")
         test_solve_cap_captcha()
