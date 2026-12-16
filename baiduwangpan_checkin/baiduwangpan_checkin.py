@@ -141,6 +141,9 @@ TASKCENTER_BALANCE_PTYPE = 10  # 任务中心余额
 CODE_OK = 0
 CODE_REPEAT_SIGNIN = 421001    # 今日已签到
 CODE_INVALID_BDUSS = -6        # cookie 失效
+CODE_TASK_LIST_FAIL = 35101    # 任务列表暂时获取失败（偶发/短时风控）
+# 任务列表 GET 的 35101 重试间隔：共 3 次尝试，两次重试间隔 30s、60s
+TASK_LIST_RETRY_DELAYS = (30, 60)
 
 REPEAT_WORDS = ("repeat", "already", "not allow", "已签", "重复")
 
@@ -151,6 +154,11 @@ LOG_PREFIX = "  "
 
 class BaiduError(Exception):
     """业务层失败：响应码不符合预期、字段缺失、状态无法确认。"""
+
+    def __init__(self, message, codes=None):
+        super(BaiduError, self).__init__(message)
+        # 业务码列表：调用方据此区分可重试的短时失败（如 35101）
+        self.codes = list(codes or [])
 
 
 class BaiduHTTPError(BaiduError):
@@ -460,9 +468,23 @@ class BaiduClient(object):
                 raise BaiduError("cookie 已失效（BDUSS 无效），请重新导出")
             hint = brief_msg(data)
             raise BaiduError(
-                "百度业务失败（%s）%s" % (bad[0], "：" + hint if hint else "")
+                "百度业务失败（%s）%s" % (bad[0], "：" + hint if hint else ""),
+                codes=bad,
             )
         return data
+
+
+def call_task_list(client, path, params=None, allowed=(CODE_OK,)):
+    """任务列表类 GET：遇到 35101 按间隔重试，仍失败则把错误抛给调用方。"""
+    for attempt in range(len(TASK_LIST_RETRY_DELAYS) + 1):
+        try:
+            return client.call(path, params, allowed=allowed)
+        except BaiduError as error:
+            if CODE_TASK_LIST_FAIL not in getattr(error, "codes", []):
+                raise
+            if attempt >= len(TASK_LIST_RETRY_DELAYS):
+                raise
+            time.sleep(TASK_LIST_RETRY_DELAYS[attempt])
 
 
 # ============================================================ 成长值测量
@@ -591,7 +613,7 @@ def answer_question(client):
 
 def get_growth_tasks(client):
     """成长值页的每日任务列表（只取 task_sys_task_growth）。"""
-    data = client.call(API_TASK_LIST, {
+    data = call_task_list(client, API_TASK_LIST, {
         "app_id": "250528",
         "web": "1",
         "clienttype": "0",
@@ -605,12 +627,25 @@ def get_growth_tasks(client):
 # ============================================================ B. App 端
 
 def app_signin_state(client):
-    data = client.call(API_APP_SIGNINLIST, {"cuid": client.cuid})
+    data = call_task_list(client, API_APP_SIGNINLIST, {"cuid": client.cuid})
     return as_dict(data.get("data"))
 
 
 def signin_app(client):
-    """App 金币任务中心签到：先查状态，签完再复核一次。"""
+    """App 金币任务中心签到：先查状态，签完再复核一次。
+
+    任务列表短时失败（35101）重试后仍不恢复时按接口不可用处理，
+    不把偶发服务端问题算成账号异常。
+    """
+    try:
+        return _signin_app(client)
+    except BaiduError as error:
+        if CODE_TASK_LIST_FAIL in getattr(error, "codes", []):
+            return "unavailable"
+        raise
+
+
+def _signin_app(client):
     state = app_signin_state(client)
     signed = state.get("signed_today")
     if signed == 1:
@@ -618,7 +653,7 @@ def signin_app(client):
     if signed != 0:
         raise BaiduError("App 签到状态无法确认（signed_today=%r）" % (signed,))
 
-    data = client.call(API_APP_TASKLIST, {
+    data = call_task_list(client, API_APP_TASKLIST, {
         "cuid": client.cuid,
         "task_from": APP_TASK_FROM,
     })
@@ -891,7 +926,7 @@ def get_taskcenter_tasks(client):
         "task_from": TASK_CENTER_FROM,
     }
     params.update(device_params(client.cuid))
-    data = client.call(API_TASK_LIST, params)
+    data = call_task_list(client, API_TASK_LIST, params)
     items = as_dict(data.get("result")).get("list") or []
     return [item for item in items if isinstance(item, dict)]
 
@@ -958,7 +993,7 @@ def get_points_tasks(client):
         "channel": "chunlei",
     }
     params.update(device_params(client.cuid))
-    data = client.call(API_POINTS_TASK_LIST, params)
+    data = call_task_list(client, API_POINTS_TASK_LIST, params)
     items = as_dict(data.get("result")).get("list") or []
     return [item for item in items if isinstance(item, dict)]
 
@@ -1005,7 +1040,9 @@ def app_task_list_params(client, config):
 
 def get_app_tasks(client, config):
     """App 任务系统页的完整任务列表。"""
-    data = client.call(API_APP_TASKLIST_NSR, app_task_list_params(client, config))
+    data = call_task_list(
+        client, API_APP_TASKLIST_NSR, app_task_list_params(client, config)
+    )
     items = as_dict(data.get("result")).get("list") or []
     return [item for item in items if isinstance(item, dict)]
 
@@ -1302,7 +1339,7 @@ def get_makeup_tasks(client):
         "task_from": MAKEUP_TASK_FROM,
     }
     params.update(device_params(client.cuid))
-    data = client.call(API_TASK_LIST, params)
+    data = call_task_list(client, API_TASK_LIST, params)
     items = as_dict(data.get("result")).get("list") or []
     return [item for item in items if isinstance(item, dict)]
 

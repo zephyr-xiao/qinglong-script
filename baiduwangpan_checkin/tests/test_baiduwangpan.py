@@ -1152,6 +1152,69 @@ class AppTaskTest(unittest.TestCase):
         self.assertTrue(report["ok"])
 
 
+class TaskListRetryTest(unittest.TestCase):
+    def _config(self):
+        config = mod.load_config()
+        config["cookie"] = "BDUSS=test"
+        return config
+
+    def test_retries_35101_then_succeeds(self):
+        task = {"task_id_str": "t1", "task_type": "70", "task_status": 0,
+                "task_from": "task_sys_daily", "task_score": 5}
+        client = FakeClient({
+            mod.API_APP_TASKLIST_NSR: [
+                {"errno": mod.CODE_TASK_LIST_FAIL,
+                 "show_msg": "获取任务列表失败"},
+                {"errno": 0, "result": {"list": [task]}},
+            ],
+        })
+        with mock.patch.object(mod.time, "sleep") as sleep:
+            tasks = mod.get_app_tasks(client, self._config())
+        self.assertEqual(len(tasks), 1)
+        calls = [c for c in client.calls if c[0] == mod.API_APP_TASKLIST_NSR]
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(mod.TASK_LIST_RETRY_DELAYS[0])
+
+    def test_retries_exhausted_raises_with_code(self):
+        client = FakeClient({
+            mod.API_APP_TASKLIST_NSR: [
+                {"errno": mod.CODE_TASK_LIST_FAIL,
+                 "show_msg": "获取任务列表失败"},
+            ],
+        })
+        with mock.patch.object(mod.time, "sleep") as sleep:
+            with self.assertRaises(mod.BaiduError) as ctx:
+                mod.get_app_tasks(client, self._config())
+        self.assertIn(mod.CODE_TASK_LIST_FAIL, ctx.exception.codes)
+        self.assertEqual(
+            [c.args[0] for c in sleep.call_args_list],
+            list(mod.TASK_LIST_RETRY_DELAYS),
+        )
+        calls = [c for c in client.calls if c[0] == mod.API_APP_TASKLIST_NSR]
+        self.assertEqual(len(calls), len(mod.TASK_LIST_RETRY_DELAYS) + 1)
+
+    def test_signin_app_returns_unavailable_on_35101(self):
+        client = FakeClient({
+            mod.API_APP_SIGNINLIST: [{"errno": 0, "data": {"signed_today": 0}}],
+            mod.API_APP_TASKLIST: [
+                {"errno": mod.CODE_TASK_LIST_FAIL,
+                 "show_msg": "获取任务列表失败"},
+            ],
+        })
+        with mock.patch.object(mod.time, "sleep"):
+            state = mod.signin_app(client)
+        self.assertEqual(state, "unavailable")
+
+    def test_non_retryable_error_not_retried(self):
+        client = FakeClient({
+            mod.API_APP_TASKLIST_NSR: [{"errno": 1011}],
+        })
+        with mock.patch.object(mod.time, "sleep") as sleep:
+            with self.assertRaises(mod.BaiduError):
+                mod.get_app_tasks(client, self._config())
+        sleep.assert_not_called()
+
+
 class QuestionWaitTest(unittest.TestCase):
     def test_already_answered_still_claims_wait_task(self):
         # 上一轮答题成功但领奖失败时，任务会一直停在 WAIT，不能因为「已答过」就永久跳过

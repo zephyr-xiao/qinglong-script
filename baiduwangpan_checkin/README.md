@@ -58,6 +58,7 @@ task baiduwangpan_checkin/baiduwangpan_checkin.py
 - **成长值接口返回 `errno: null` + `error_code: 0`** → 实测如此，`null` 按「字段不存在」处理，不判格式异常。
 - **签到成功但成长值没涨** → 成长值只用于如实展示，不作成功判据（签到本身可能 +0）；测量失败只记 warning，不参与账号成败。
 - **App 任务 `tasksave` 返回 `40002 user task does not exist`** → 缺 App 客户端参数。必须带 `cuid`/`devuid`、`clienttype=1`、`version`、`channel`、`app=android`；脚本的 App 任务模块已带全。旧版把 `devuid` 写成随机数也会触发这个错误。
+- **任务列表返回 `35101 获取任务列表失败`** → 百度服务端短时失败或短时风控。任务列表类接口遇到 35101 会间隔 30s、60s 自动重试（共 3 次）；仍失败时 App签到 记为「接口不可用」、App任务 记警告并跳过，不把账号判成异常。
 - **任务列表只返回 16/38 条** → 参数不全或设备号不是真实 `devuid`。`task_from` 要含 `task_sys_badge` 等 7 个分类，且 `cuid`/`devuid` 用手机 App 的稳定设备号；填 `BAIDU_CUID` 后可返回 71 条（含美团/京东等外部任务）。
 - **外部任务（美团/京东等 type 84）需要真机吗** → 不需要。实测直接调 `tasksave` 就能进入待领奖状态，再 `receive_award` 领金币；脚本已自动处理。
 - **可重复任务只做一次** → 脚本按 `task_count_max` 循环上报 + 领奖（例如观看广告视频 15 次），按响应里的 `finishCount`/`limitCount` 判断是否继续。
