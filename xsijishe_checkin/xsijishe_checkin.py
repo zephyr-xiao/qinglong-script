@@ -27,8 +27,9 @@ OCR 使用本地 ddddocr 库，无需部署外部服务。
                              全部失败时再用 Playwright 渲染发布页兜底
   SIJISHE_DEBUG            true/false  默认 false，输出接口响应细节用于排错
 
-依赖：requests, beautifulsoup4；ddddocr（仅验证码防御路径需要）；
+依赖：requests, beautifulsoup4, curl_cffi；ddddocr（仅验证码防御路径需要）；
       playwright（可选，仅域名发现兜底需要，需额外安装 chromium）
+      curl_cffi 用于模拟浏览器 TLS 指纹规避 Cloudflare 挑战页，缺失时回退 requests
 
 定时建议：一天两次（9:00 和 20:00），避免签到遗漏
 cron: 10 9,20 * * *
@@ -66,6 +67,23 @@ try:
 except ImportError:
     print("❌ 缺少 requests 库，请在青龙面板「依赖管理」-「Python」中安装 requests")
     sys.exit(1)
+
+# ❸ HTTP 后端选择：优先 curl_cffi 模拟 Chrome 的 TLS/HTTP2 指纹。
+# 站点前置 Cloudflare 会按 TLS 指纹判定 bot：容器里标准 requests（OpenSSL 3.0 指纹）
+# 会收到 Managed Challenge（403 + cf-mitigated: challenge 的 JS 挑战页，重试无法通过）；
+# curl_cffi 指纹下 CF 只给普通 cookie 门槛，同 session 重试即 200。
+# 未安装 curl_cffi 时回退 requests，脚本仍可运行，但可能被 Cloudflare 挑战。
+try:
+    from curl_cffi import requests as curl_requests
+    _SESSION_CLS = curl_requests.Session
+    _SSL_ERROR_CLS = curl_requests.exceptions.SSLError
+    HTTP_BACKEND = "curl_cffi"
+except Exception:
+    # ImportError 之外还可能是动态库加载失败（OSError），一律回退 requests
+    curl_requests = None
+    _SESSION_CLS = requests.Session
+    _SSL_ERROR_CLS = requests.exceptions.SSLError
+    HTTP_BACKEND = "requests"
 
 try:
     from bs4 import BeautifulSoup
@@ -433,10 +451,12 @@ def apply_cookies(session: requests.Session, cookie_str: str) -> None:
 
 
 def get_session_cookies_str(session: requests.Session) -> str:
-    """从 session 提取 Cookie 字符串用于缓存。"""
-    parts = []
-    for cookie in session.cookies:
-        parts.append(f"{cookie.name}={cookie.value}")
+    """从 session 提取 Cookie 字符串用于缓存。
+
+    requests 的 RequestsCookieJar 与 curl_cffi 的 Cookies 都支持 items()；
+    直接迭代 curl_cffi 的 Cookies 产出的是字符串而非 Cookie 对象。
+    """
+    parts = [f"{name}={value}" for name, value in session.cookies.items()]
     return "; ".join(parts)
 
 
@@ -936,18 +956,37 @@ def fetch_sign_stats(host: str, session: requests.Session, debug: bool) -> str:
 # ============================ 单账号执行 ============================
 
 # SSL/连接类错误关键词（切换域名可恢复）。统一小写做大小写不敏感匹配：
-# urllib3/requests 的异常消息大小写不定（如 ReadTimeout 与 "Read timed out"）。
+# urllib3/requests 的异常消息大小写不定（如 ReadTimeout 与 "Read timed out"）；
+# 后半段是 curl_cffi（BoringSSL/curl）异常消息的特征，如
+# "Failed to perform, curl: (35) BoringSSL SSL_connect: ... (SSL_ERROR_SYSCALL...)"。
 _NETWORK_ERR_KEYWORDS = ("sslerror", "ssleoferror", "connectionerror", "maxretryerror",
                          "timeout", "timed out", "connection refused",
                          "eof occurred", "unexpected_eof", "connection aborted",
                          "filenotfounderror", "getaddrinfo failed", "connection reset",
-                         "remotedisconnected")
+                         "remotedisconnected",
+                         "failed to perform", "ssl_error", "ssl connect error",
+                         "connection closed abruptly", "could not resolve host",
+                         "failed to connect", "recv failure", "send failure",
+                         "connection was reset")
 
 
 def _is_network_error(err: Exception) -> bool:
     """判断是否为网络/SSL 类错误（切换域名可能恢复），而非业务逻辑错误。"""
     msg = str(err).lower()
     return any(kw in msg for kw in _NETWORK_ERR_KEYWORDS)
+
+
+def _is_cf_challenge(resp) -> bool:
+    """判断响应是否为 Cloudflare Managed Challenge（JS 挑战页）。
+
+    这种 403 是浏览器/TLS 指纹被判定为 bot 后下发的 JS 挑战页，同 session 重试
+    无法通过；要与「403 cookie 门槛」（下发 cookie 后同 session 再请求即 200）区分。
+    """
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        return str(headers.get("cf-mitigated", "")).lower() == "challenge"
+    except Exception:
+        return False
 
 
 def _is_transient_http_error(err: Exception) -> bool:
@@ -981,7 +1020,13 @@ def _result(success: bool, reason: str, message: str, label: str, host: str) -> 
 
 
 def _new_session(proxy: str = "") -> requests.Session:
-    """构建会话：TLS 默认校验证书 + trust_env 关闭 + 瞬时故障同域名重试。
+    """构建会话：浏览器 TLS 指纹（curl_cffi）+ TLS 默认校验证书 + trust_env 关闭 +
+    瞬时故障同域名重试。
+
+    优先用 curl_cffi 模拟 Chrome 的 TLS/HTTP2 指纹：站点前置 Cloudflare，容器里
+    标准 requests（OpenSSL 3.0）的指纹会被判定为 bot 并下发 JS 挑战页
+    （cf-mitigated: challenge），重试无法通过；curl_cffi 指纹下 CF 只给普通 cookie
+    门槛，同 session 重试即放行。未安装 curl_cffi 时回退 requests。
 
     trust_env 关闭后 requests 不再静默读系统环境/注册表代理（Windows 上会击穿
     SIJISHE_PROXY > 青龙全局代理 > 直连的优先级链）；仅当确系 SSL 握手失败时
@@ -990,13 +1035,16 @@ def _new_session(proxy: str = "") -> requests.Session:
     站点与 Cloudflare 会在首个请求返回 403 并下发 cookie，同一会话再请求即放行；
     429/5xx 多为边缘抖动。这类故障在域名内重试比切域名更快恢复，因此统一在会话层
     处理，业务层只会拿到「可用响应」或「确实不可用」。"""
-    session = requests.Session()
+    if curl_requests is not None:
+        session = curl_requests.Session(impersonate="chrome")
+    else:
+        session = requests.Session()
     session.trust_env = False
     session.verify = True
     if proxy:
         session.proxies.update({"http": proxy, "https": proxy})
     _orig_request = session.request
-    state = {"downgraded": False}
+    state = {"downgraded": False, "challenge_warned": False}
 
     def _request(method, url, **kwargs):
         attempt = 0
@@ -1004,7 +1052,7 @@ def _new_session(proxy: str = "") -> requests.Session:
             attempt += 1
             try:
                 resp = _orig_request(method, url, **kwargs)
-            except requests.exceptions.SSLError:
+            except _SSL_ERROR_CLS:
                 # 证书/握手失败只降级一次，且重试次数用尽时仍要把异常抛给上层
                 if state["downgraded"] or attempt >= MAX_TRANSIENT_RETRY:
                     raise
@@ -1018,6 +1066,16 @@ def _new_session(proxy: str = "") -> requests.Session:
                     pass
                 continue
             if resp.status_code in _TRANSIENT_HTTP_STATUS and attempt < MAX_TRANSIENT_RETRY:
+                if _is_cf_challenge(resp):
+                    # JS 挑战页重试无意义，直接返回交给上层按主机级故障处理
+                    if not state["challenge_warned"]:
+                        state["challenge_warned"] = True
+                        hint = ("请检查 curl_cffi 版本是否被站点新指纹规则识别"
+                                if curl_requests is not None else "请安装 curl_cffi 后重试")
+                        print(f"   ⚠️ 收到 Cloudflare 挑战页（cf-mitigated: challenge），"
+                              f"TLS 指纹被判定为 bot，同会话重试无法通过；"
+                              f"当前 HTTP 后端: {HTTP_BACKEND}（{hint}）")
+                    return resp
                 time.sleep(random.uniform(*TRANSIENT_RETRY_DELAY))
                 continue
             return resp
@@ -1284,6 +1342,10 @@ def main():
         print(f"🌐 代理: {mask_proxy(PROXY)}（来源: {source_desc}）")
     else:
         print("🌐 代理: 未配置，直连（站点需要代理时请设置 SIJISHE_PROXY）")
+    backend_desc = HTTP_BACKEND
+    if curl_requests is None:
+        backend_desc += "（未安装 curl_cffi，可能被 Cloudflare 挑战页拦截）"
+    print(f"🧬 HTTP 后端: {backend_desc}")
 
     # 解析账号
     raw_accounts = (os.getenv("SIJISHE_ACCOUNTS") or "").strip()

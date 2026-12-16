@@ -3,7 +3,7 @@
 
 覆盖：账号解析（含 Cookie/@ 歧义回归）/ 邮箱脱敏 / 域名候选与运行时排序学习 /
 签到接口三态判定 / 签到统计解析 / 网络错误判定 / Cookie 缓存单账号读写与删除 /
-同账号连续登录失败熔断 / Playwright 兜底开关。
+同账号连续登录失败熔断 / Playwright 兜底开关 / curl_cffi 后端与 Cloudflare 挑战页判定。
 真实网络请求不进单测（本地干跑负责）。
 """
 import io
@@ -42,6 +42,12 @@ try:
     _HAS_REQUESTS = True
 except ImportError:
     _HAS_REQUESTS = False
+
+try:
+    import curl_cffi  # noqa: F401  仅 curl_cffi 后端相关用例需要
+    _HAS_CURL_CFFI = True
+except Exception:
+    _HAS_CURL_CFFI = False
 
 
 @contextlib.contextmanager
@@ -347,9 +353,34 @@ class TestIsNetworkError(unittest.TestCase):
         self.assertTrue(msc._is_network_error(Exception("Connection reset by peer")))
         self.assertTrue(msc._is_network_error(Exception("HTTPSConnectionPool timeout")))
 
+    def test_curl_cffi_error_messages(self):
+        """curl_cffi（BoringSSL/curl）的异常文本也属网络错误，换域名可能恢复。"""
+        self.assertTrue(msc._is_network_error(Exception(
+            "Failed to perform, curl: (35) BoringSSL SSL_connect: Connection closed "
+            "abruptly (SSL_ERROR_SYSCALL; error queue empty)")))
+        self.assertTrue(msc._is_network_error(Exception(
+            "Failed to perform, curl: (6) Could not resolve host: example.com")))
+        self.assertTrue(msc._is_network_error(Exception(
+            "Failed to perform, curl: (7) Failed to connect to example.com port 443")))
+
     def test_business_error(self):
         self.assertFalse(msc._is_network_error(Exception("登录失败")))
         self.assertFalse(msc._is_network_error(Exception("HTTP 404")))
+
+
+class TestIsCfChallenge(unittest.TestCase):
+    """Cloudflare Managed Challenge 与 403 cookie 门槛的区分。"""
+
+    def test_challenge_header(self):
+        resp = types.SimpleNamespace(headers={"cf-mitigated": "challenge"})
+        self.assertTrue(msc._is_cf_challenge(resp))
+
+    def test_cookie_gate_403_not_challenge(self):
+        resp = types.SimpleNamespace(headers={"server": "cloudflare"})
+        self.assertFalse(msc._is_cf_challenge(resp))
+
+    def test_response_without_headers(self):
+        self.assertFalse(msc._is_cf_challenge(types.SimpleNamespace()))
 
 
 class TestTransientHttpError(unittest.TestCase):
@@ -593,7 +624,7 @@ class TestCookieCache(unittest.TestCase):
 
 
 class TestNewSession(unittest.TestCase):
-    """会话构建：trust_env 关闭 + TLS 默认校验 + SSL 握手失败一次性降级。"""
+    """会话构建：curl_cffi 指纹后端 + trust_env 关闭 + TLS 默认校验 + 瞬时故障重试。"""
 
     def test_defaults(self):
         s = msc._new_session("")
@@ -604,11 +635,23 @@ class TestNewSession(unittest.TestCase):
         s = msc._new_session("http://127.0.0.1:7890")
         self.assertEqual(s.proxies["https"], "http://127.0.0.1:7890")
 
-    @unittest.skipUnless(_HAS_REQUESTS, "需要真实 requests 库")
+    def test_backend_selection(self):
+        """curl_cffi 可用时用 Chrome 指纹会话，缺失时回退 requests。"""
+        if _HAS_CURL_CFFI:
+            self.assertEqual(msc.HTTP_BACKEND, "curl_cffi")
+            s = msc._new_session("")
+            self.assertEqual(type(s).__module__, "curl_cffi.requests.session")
+        else:
+            self.assertEqual(msc.HTTP_BACKEND, "requests")
+            if _HAS_REQUESTS:
+                s = msc._new_session("")
+                self.assertEqual(type(s).__module__, "requests.sessions")
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
     def test_ssl_error_downgrades_once_and_retries(self):
         fake_resp = mock.MagicMock(status_code=200)
-        ssl_err = requests.exceptions.SSLError("handshake failed")
-        with mock.patch.object(requests.Session, "request",
+        ssl_err = msc._SSL_ERROR_CLS("handshake failed")
+        with mock.patch.object(msc._SESSION_CLS, "request",
                                side_effect=[ssl_err, fake_resp]) as m:
             s = msc._new_session("")
             resp = s.get("https://example.com/")
@@ -616,21 +659,21 @@ class TestNewSession(unittest.TestCase):
         self.assertFalse(s.verify)
         self.assertEqual(m.call_count, 2)
 
-    @unittest.skipUnless(_HAS_REQUESTS, "需要真实 requests 库")
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
     def test_persistent_ssl_error_still_raises(self):
-        ssl_err = requests.exceptions.SSLError("handshake failed")
-        with mock.patch.object(requests.Session, "request", side_effect=ssl_err):
+        ssl_err = msc._SSL_ERROR_CLS("handshake failed")
+        with mock.patch.object(msc._SESSION_CLS, "request", side_effect=ssl_err):
             s = msc._new_session("")
-            with self.assertRaises(requests.exceptions.SSLError):
+            with self.assertRaises(msc._SSL_ERROR_CLS):
                 s.get("https://example.com/")
         self.assertFalse(s.verify)
 
-    @unittest.skipUnless(_HAS_REQUESTS, "需要真实 requests 库")
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
     def test_403_retried_then_success(self):
         """站点首请求 403 + Set-Cookie，同会话第二次即 200（2026-11-06 实测）。"""
-        r403 = mock.MagicMock(status_code=403)
+        r403 = mock.MagicMock(status_code=403, headers={})
         r200 = mock.MagicMock(status_code=200)
-        with mock.patch.object(requests.Session, "request",
+        with mock.patch.object(msc._SESSION_CLS, "request",
                                side_effect=[r403, r200]) as m, \
                 mock.patch.object(msc.time, "sleep"):
             s = msc._new_session("")
@@ -638,16 +681,54 @@ class TestNewSession(unittest.TestCase):
         self.assertIs(resp, r200)
         self.assertEqual(m.call_count, 2)
 
-    @unittest.skipUnless(_HAS_REQUESTS, "需要真实 requests 库")
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_cf_challenge_not_retried(self):
+        """403 + cf-mitigated: challenge 是 JS 挑战页，重试无意义，只请求一次。"""
+        r_challenge = mock.MagicMock(status_code=403,
+                                     headers={"cf-mitigated": "challenge"})
+        with mock.patch.object(msc._SESSION_CLS, "request",
+                               return_value=r_challenge) as m, \
+                mock.patch.object(msc.time, "sleep") as sleep:
+            s = msc._new_session("")
+            resp = s.get("https://example.com/")
+        self.assertIs(resp, r_challenge)
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
     def test_transient_status_retry_exhausted(self):
         """持续 520 时按上限重试，最后把响应交回上层（由 raise_for_status 处理）。"""
-        r520 = mock.MagicMock(status_code=520)
-        with mock.patch.object(requests.Session, "request", return_value=r520) as m, \
+        r520 = mock.MagicMock(status_code=520, headers={})
+        with mock.patch.object(msc._SESSION_CLS, "request", return_value=r520) as m, \
                 mock.patch.object(msc.time, "sleep"):
             s = msc._new_session("")
             resp = s.get("https://example.com/")
         self.assertIs(resp, r520)
         self.assertEqual(m.call_count, msc.MAX_TRANSIENT_RETRY)
+
+
+class TestSessionCookiesStr(unittest.TestCase):
+    """Cookie 字符串提取对 requests 与 curl_cffi 两种 session 都要兼容。"""
+
+    @unittest.skipUnless(_HAS_REQUESTS, "需要真实 requests 库")
+    def test_requests_session_cookies(self):
+        s = requests.Session()
+        s.cookies.set("SgL6_2132_saltkey", "AbCd1234")
+        s.cookies.set("server_session_5db84476", "deadbeef")
+        cookie_str = msc.get_session_cookies_str(s)
+        self.assertIn("SgL6_2132_saltkey=AbCd1234", cookie_str)
+        self.assertIn("server_session_5db84476=deadbeef", cookie_str)
+
+    @unittest.skipUnless(_HAS_CURL_CFFI, "需要 curl_cffi 库")
+    def test_curl_cffi_session_cookies(self):
+        """curl_cffi 的 Cookies 直接迭代产出字符串，必须走 items() 取键值。"""
+        from curl_cffi import requests as curl_requests
+        s = curl_requests.Session()
+        s.cookies.set("SgL6_2132_saltkey", "AbCd1234")
+        s.cookies.set("server_session_5db84476", "deadbeef")
+        cookie_str = msc.get_session_cookies_str(s)
+        self.assertIn("SgL6_2132_saltkey=AbCd1234", cookie_str)
+        self.assertIn("server_session_5db84476=deadbeef", cookie_str)
 
 
 if __name__ == "__main__":

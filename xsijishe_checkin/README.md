@@ -34,7 +34,7 @@ SIJISHE_ACCOUNTS=your@email.com&yourpassword
 
 ## 依赖安装
 
-青龙「依赖管理」→「Python」安装 `requests`、`beautifulsoup4`（必需）。`ddddocr` 仅在站点触发登录验证码时需要；`playwright`（另需 chromium）仅在内置域名全部失效、需渲染发布页兜底时需要。
+青龙「依赖管理」→「Python」安装 `requests`、`beautifulsoup4`、`curl_cffi`（必需）。`curl_cffi` 用于模拟浏览器 TLS 指纹，规避 Cloudflare 挑战页；未安装时回退 `requests`，但容器内标准 requests 的 OpenSSL 指纹可能被 Cloudflare 判定为 bot 并返回 JS 挑战页（403 + `cf-mitigated: challenge`）。`ddddocr` 仅在站点触发登录验证码时需要；`playwright`（另需 chromium）仅在内置域名全部失效、需渲染发布页兜底时需要。
 
 ## 凭证获取
 
@@ -46,6 +46,8 @@ SIJISHE_ACCOUNTS=your@email.com&yourpassword
 
 站点的 403 是 cookie 门槛而非封禁：首个请求返回 403 并下发 cookie，同一会话再请求即 200。脚本对 403 / 429 / 5xx（含 Cloudflare 520~524）在同一域名内退避重试，最多 3 次，仍失败才切下一个域名。
 
+Cloudflare 的 403 有两种，必须区分：cookie 门槛（下发 cookie，同 session 再请求即 200，可重试恢复）与 Managed Challenge（响应头 `cf-mitigated: challenge`，约 5.7KB 的 "Just a moment..." JS 挑战页，需浏览器执行 JS，重试无效）。后者是 TLS/浏览器指纹被判定为 bot：容器里标准 requests（OpenSSL 3.0 指纹）会触发，`curl_cffi` 模拟 Chrome 指纹后即退化为 cookie 门槛。脚本遇到 challenge 不再空转重试，直接换域名并提示检查 curl_cffi。
+
 失败判定分两类：主机级故障（TLS EOF、连接失败、403/429/5xx、登录响应不是 Discuz 应答）换域名重试，不累加登录失败、不删 Cookie 缓存；真实登录失败（拿到 Discuz CDATA 应答但没有「欢迎您回来」）计入熔断，同一账号连续 2 次即中止，避免把账号推进验证码流程。
 
 已失效域名不要加回候选：`sjs96.com` / `sjs66.com`（301 跳发布页）、`dlsjs.com`（TLS 握手 EOF）、`xsijishe.ink` / `sjslt.cc`（JS 跳转页）、`sjs47.com`（DNS 与 TLS 均失败）。
@@ -53,6 +55,7 @@ SIJISHE_ACCOUNTS=your@email.com&yourpassword
 ## 常见问题
 
 - **容器内 TLS EOF 或莫名 403** → 多为容器 DNS 被污染，确认 `SIJISHE_PROXY` 或青龙全局代理可用。
+- **全域名 403 且日志提示 Cloudflare 挑战页** → 确认已安装 `curl_cffi`（脚本会自动使用 Chrome TLS 指纹），并确认代理可用。
 - **签到成功文案对不上** → 成功判定按 `<h3>签到成功</h3>` + `获得随机奖励 N车票` 钉死，站点改文案时以日志里的接口响应原文对照。
 - **Cookie 缓存安全** → `xsijishe_cookie.json` 为明文，已写入时收紧到 0600（非 POSIX 环境跳过），仓库根 `.gitignore` 的 `*_cookie.json` 兜底，勿提交。
 - 通知复用青龙 `notify.py`，不用在脚本里单独配推送。
