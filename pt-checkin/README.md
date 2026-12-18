@@ -27,7 +27,7 @@ task pt-checkin/pt_checkin.js
 | `PT_OCR_API_KEY` | 否 | 空 | 对应 API Key |
 | `PT_OCR_MODEL` | 否 | `gpt-4o-mini` | 视觉模型名 |
 | `PT_PYTHON` | 否 | `python` | ddddocr 降级用的 Python 解释器 |
-| `PT_PROXY` | 否 | 空 | HTTP 代理；留空时回退青龙全局代理（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `GLOBAL_AGENT_*`） |
+| `PT_PROXY` | 否 | 空 | HTTP 代理，如 `http://172.17.0.1:7890`；留空直连 |
 | `PT_NOTIFY_ONLY_FAIL` | 否 | 空 | `1` = 仅失败时推送 |
 | `PT_DEBUG` | 否 | 空 | `1` = 打印详细调试信息（含页面片段，注意勿泄露） |
 | `PT_TIMEOUT` | 否 | `20` | HTTP 超时秒数（OCR 识别固定 60s） |

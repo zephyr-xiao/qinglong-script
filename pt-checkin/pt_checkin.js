@@ -18,9 +18,7 @@
  *   PT_OCR_API_KEY            【可选】对应 API Key；未配置或调用失败时自动降级到本地 ddddocr（需 Python + ddddocr + opencv-python）
  *   PT_OCR_MODEL              【可选】视觉模型名，默认 gpt-4o-mini
  *   PT_PYTHON                 【可选】ddddocr 降级用的 Python 解释器路径，默认 python
- *   PT_PROXY                  【可选】HTTP 代理，如 http://172.17.0.1:7890
- *                                      未配置时自动回退青龙全局代理（HTTPS_PROXY /
- *                                      HTTP_PROXY / ALL_PROXY / GLOBAL_AGENT_*）
+ *   PT_PROXY                  【可选】HTTP 代理，如 http://172.17.0.1:7890；未配置时直连
  *   PT_NOTIFY_ONLY_FAIL       【可选】1 = 仅失败时推送
  *   PT_DEBUG                  【可选】1 = 打印详细调试信息（含页面片段，注意勿泄露）
  *   PT_TIMEOUT                【可选】HTTP 超时秒数，默认 20
@@ -75,27 +73,9 @@ const UA_LIST = [
 ];
 const UA = UA_LIST[Math.floor(Math.random() * UA_LIST.length)];
 
-// 代理注入（青龙容器内常用 http://172.17.0.1:7890 走宿主机代理）
-// 优先级：PT_PROXY > 青龙全局代理变量 > 直连。
-// undici 的 fetch 不读取环境变量，global-agent 也管不到它，故此处显式解析；
-// GLOBAL_AGENT_* 是青龙给 Node 脚本准备的全局代理变量名。
-const GLOBAL_PROXY_KEYS = [
-  'HTTPS_PROXY', 'https_proxy',
-  'HTTP_PROXY', 'http_proxy',
-  'ALL_PROXY', 'all_proxy',
-  'GLOBAL_AGENT_HTTPS_PROXY', 'GLOBAL_AGENT_HTTP_PROXY',
-];
-
-// 返回 { url, source }，source 为命中的变量名，未命中则两者均为空串
-function resolveProxy(specificKeys = []) {
-  for (const key of [...specificKeys, ...GLOBAL_PROXY_KEYS]) {
-    const value = (process.env[key] || '').trim();
-    if (value) return { url: value, source: key };
-  }
-  return { url: '', source: '' };
-}
-
-const { url: PROXY, source: PROXY_SOURCE } = resolveProxy(['PT_PROXY']);
+// 代理注入（仅读取 PT_PROXY，未配置则直连）
+// undici 的 fetch 不读取环境变量，故此处显式解析并注入 dispatcher
+const PROXY = (process.env.PT_PROXY || '').trim();
 const proxyAgent = PROXY ? new ProxyAgent(PROXY) : null;
 const FETCH_OPTIONS = proxyAgent ? { dispatcher: proxyAgent } : {};
 
@@ -1205,13 +1185,7 @@ async function main() {
 async function runAll() {
   console.log('=== PT 站点自动签到开始 ===');
   console.log(`UA: ${UA.substring(0, 60)}...`);
-  if (PROXY) {
-    console.log(PROXY_SOURCE === 'PT_PROXY'
-      ? `代理: ${PROXY}`
-      : `代理: ${PROXY}（来源: ${PROXY_SOURCE}）`);
-  } else {
-    console.log('代理: 未配置（直连）');
-  }
+  console.log(PROXY ? `代理: ${PROXY}` : '代理: 未配置（直连）');
 
   const tasks = [
     { name: 'NovaHD', fn: processNovahd },
