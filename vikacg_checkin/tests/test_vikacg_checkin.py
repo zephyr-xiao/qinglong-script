@@ -866,5 +866,406 @@ class TestDescribeCurlCffiErrors(unittest.TestCase):
         self.assertIn("VIKACG_PROXY", msg)
 
 
+class TestDeviceIdentityReuse(unittest.TestCase):
+    """设备指纹复用：重登不换设备，只有缓存里没有指纹时才生成新的一对。"""
+
+    def setUp(self):
+        self._orig_file = vc.TOKEN_CACHE_FILE
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        self._tmp_path = path
+        vc.TOKEN_CACHE_FILE = vc.Path(path)
+
+    def tearDown(self):
+        vc.TOKEN_CACHE_FILE = self._orig_file
+        if os.path.exists(self._tmp_path):
+            os.remove(self._tmp_path)
+
+    def test_ensure_token_relogin_reuses_cached_identity(self):
+        token = TestJwtExp._make_jwt({"exp": int(time.time()) + 3600})
+        vc.write_token_cache("a@x.com", {"token": token, "refreshToken": "",
+                                         "deviceCode": "dev-old", "clientCode": "cli-old"})
+        with mock.patch.object(vc, "do_login", return_value={
+                "token": "t2", "refreshToken": "r2", "deviceCode": "dev-old",
+                "clientCode": "cli-old", "nickname": ""}) as ml, \
+             mock.patch.object(vc, "write_token_cache"):
+            vc.ensure_token(mock.MagicMock(), "a@x.com", "pw", 30)
+        ml.assert_called_once_with(
+            mock.ANY, "a@x.com", "pw", 30,
+            device_code="dev-old", client_code="cli-old")
+
+    def test_401_relogin_reuses_current_identity(self):
+        auth = {"token": "tok", "refreshToken": "r", "deviceCode": "dev-1",
+                "clientCode": "cli-1", "nickname": "", "from": "cache"}
+        resp_401 = {"http_code": 401, "json": {"status": "fail", "message": "未登录"}}
+        resp_ok = {"http_code": 200,
+                   "json": {"status": "success", "data": {"count": 100}}}
+        with mock.patch.object(vc, "ensure_token", return_value=auth), \
+             mock.patch.object(vc, "api_post", side_effect=[resp_401, resp_ok]), \
+             mock.patch.object(vc, "do_refresh", return_value=None), \
+             mock.patch.object(vc, "do_login", return_value=dict(auth, token="tok2")) as ml, \
+             mock.patch.object(vc, "write_token_cache"):
+            result = vc.run_one_task(mock.MagicMock(), "a@x.com", "pw", 30, False)
+        self.assertTrue(result["success"])
+        ml.assert_called_once_with(
+            mock.ANY, "a@x.com", "pw", 30,
+            device_code="dev-1", client_code="cli-1")
+
+    def test_do_login_reuses_provided_identity(self):
+        resp = {"http_code": 200, "json": {
+            "status": "success",
+            "data": {"token": "t", "refreshToken": "r", "user": {"name": "n"}}}}
+        with mock.patch.object(vc, "api_post", return_value=resp) as mp, \
+             mock.patch.object(vc, "new_device_identity") as mi:
+            entry = vc.do_login(mock.MagicMock(), "a@x.com", "pw", 30,
+                                device_code="dev-1", client_code="cli-1")
+        mi.assert_not_called()
+        self.assertEqual(entry["deviceCode"], "dev-1")
+        self.assertEqual(entry["clientCode"], "cli-1")
+        self.assertEqual(mp.call_args.args[3], "dev-1")
+        self.assertEqual(mp.call_args.args[4], "cli-1")
+
+    def test_do_login_generates_when_missing(self):
+        resp = {"http_code": 200, "json": {
+            "status": "success",
+            "data": {"token": "t", "refreshToken": "r", "user": {"name": "n"}}}}
+        with mock.patch.object(vc, "api_post", return_value=resp), \
+             mock.patch.object(vc, "new_device_identity",
+                               return_value=("new-d", "new-c")) as mi:
+            entry = vc.do_login(mock.MagicMock(), "a@x.com", "pw", 30)
+        mi.assert_called_once()
+        self.assertEqual(entry["deviceCode"], "new-d")
+        self.assertEqual(entry["clientCode"], "new-c")
+
+
+class TestWarmupSession(unittest.TestCase):
+    """首页预热：文档导航 GET、失败不抛错、不阻断签到。"""
+
+    @staticmethod
+    def _resp(status=200, body="<html>ok</html>", headers=None):
+        resp = mock.MagicMock()
+        resp.status_code = status
+        resp.headers = headers or {"Content-Type": "text/html"}
+        resp.text = body
+        return resp
+
+    def test_get_homepage_with_document_headers(self):
+        session = mock.MagicMock()
+        session.get.return_value = self._resp()
+        with mock.patch("builtins.print"):
+            ok = vc.warmup_session(session, 30)
+        self.assertTrue(ok)
+        args, kwargs = session.get.call_args
+        self.assertEqual(args[0], vc.BASE_URL + "/")
+        self.assertEqual(kwargs["timeout"], 30)
+        headers = kwargs["headers"]
+        self.assertEqual(headers["Sec-Fetch-Dest"], "document")
+        self.assertEqual(headers["Sec-Fetch-Mode"], "navigate")
+        self.assertEqual(headers["Sec-Fetch-Site"], "none")
+        self.assertEqual(headers["Sec-Fetch-User"], "?1")
+        self.assertEqual(headers["Upgrade-Insecure-Requests"], "1")
+        self.assertNotIn("Origin", headers)
+        self.assertNotIn("Referer", headers)
+
+    def test_network_error_does_not_raise(self):
+        session = mock.MagicMock()
+        session.get.side_effect = requests.exceptions.ConnectionError("reset")
+        with mock.patch("builtins.print"):
+            self.assertFalse(vc.warmup_session(session, 30))
+
+    def test_http_error_does_not_raise(self):
+        session = mock.MagicMock()
+        session.get.return_value = self._resp(status=503, body="Bad Gateway")
+        with mock.patch("builtins.print"):
+            self.assertFalse(vc.warmup_session(session, 30))
+
+    def test_cf_challenge_reported_but_not_fatal(self):
+        session = mock.MagicMock()
+        session.get.return_value = _html_resp()
+        with mock.patch("builtins.print") as mp:
+            self.assertFalse(vc.warmup_session(session, 30))
+        self.assertIn("Cloudflare", mp.call_args.args[0])
+
+    def test_unexpected_exception_does_not_raise(self):
+        session = mock.MagicMock()
+        session.get.side_effect = ValueError("boom")
+        with mock.patch("builtins.print"):
+            self.assertFalse(vc.warmup_session(session, 30))
+
+
+class TestFailoverSessionGet(unittest.TestCase):
+    """预热用的 get() 也要走主备路由切换。"""
+
+    def test_get_switches_on_connection_error(self):
+        primary, fallback = mock.MagicMock(), mock.MagicMock()
+        primary.get.side_effect = requests.exceptions.ConnectionError("reset")
+        ok = mock.MagicMock(status_code=200)
+        fallback.get.return_value = ok
+        session = vc.FailoverSession(primary, fallback, "代理", "直连")
+        self.assertIs(session.get("https://example.com/"), ok)
+        self.assertTrue(session.switched)
+
+    def test_get_no_fallback_reraises(self):
+        primary = mock.MagicMock()
+        primary.get.side_effect = requests.exceptions.ConnectionError("reset")
+        session = vc.FailoverSession(primary, None, "直连", "")
+        with self.assertRaises(requests.exceptions.ConnectionError):
+            session.get("https://example.com/")
+
+    def test_after_switch_uses_fallback_directly(self):
+        primary, fallback = mock.MagicMock(), mock.MagicMock()
+        primary.post.side_effect = requests.exceptions.ConnectionError("reset")
+        fallback.post.return_value = mock.MagicMock(status_code=200)
+        session = vc.FailoverSession(primary, fallback, "代理", "直连")
+        session.post("https://example.com/")
+        session.post("https://example.com/")
+        self.assertEqual(primary.post.call_count, 1)
+        self.assertEqual(fallback.post.call_count, 2)
+
+
+class TestHeaderAlignment(unittest.TestCase):
+    """请求头与 TLS 指纹对齐：curl_cffi 路径不写死旧 UA，XHR 不带导航专属头。"""
+
+    def test_cffi_path_does_not_override_ua_or_client_hints(self):
+        fake_module = mock.MagicMock()
+        fake_session = fake_module.Session.return_value
+        with mock.patch.object(vc, "cffi_requests", fake_module), \
+             mock.patch.object(vc, "HTTP_IMPERSONATE", "chrome"):
+            session = vc.make_session("http://p:1")
+        self.assertIs(session, fake_session)
+        fake_session.headers.update.assert_not_called()
+
+    def test_requests_fallback_sets_static_browser_headers(self):
+        with mock.patch.object(vc, "cffi_requests", None), \
+             mock.patch.dict(os.environ, {"VIKACG_INSECURE": ""}, clear=False):
+            session = vc.make_session("")
+        self.assertEqual(session.headers["User-Agent"], vc.USER_AGENT)
+        self.assertIn("Sec-Ch-Ua", session.headers)
+        major = vc.USER_AGENT.split("Chrome/")[1].split(".")[0]
+        self.assertIn(f'v="{major}"', session.headers["Sec-Ch-Ua"])
+
+    def test_build_headers_cffi_removes_navigation_only_headers(self):
+        with mock.patch.object(vc, "cffi_requests", mock.MagicMock()):
+            headers = vc.build_headers("d", "c", token="t")
+        for name in ("Sec-Fetch-User", "Upgrade-Insecure-Requests", "Cache-Control"):
+            self.assertIn(name, headers)
+            self.assertIsNone(headers[name])
+        self.assertNotIn("User-Agent", headers)
+        self.assertNotIn("Sec-Ch-Ua", headers)
+        self.assertEqual(headers["Sec-Fetch-Dest"], "empty")
+        self.assertEqual(headers["Authorization"], "Bearer t")
+
+    def test_build_headers_requests_fallback_has_no_none_values(self):
+        with mock.patch.object(vc, "cffi_requests", None):
+            headers = vc.build_headers("d", "c")
+        self.assertTrue(all(value is not None for value in headers.values()))
+        self.assertNotIn("User-Agent", headers)  # 静态头挂在 session 上
+
+
+class TestPauseBetweenWarmupAndApi(unittest.TestCase):
+    def test_uses_random_delay_range(self):
+        with mock.patch.object(vc.random, "uniform", return_value=2.5) as mu, \
+             mock.patch.object(vc.time, "sleep") as ms:
+            vc.pause_between_warmup_and_api()
+        mu.assert_called_once_with(*vc.WARMUP_TO_API_DELAY)
+        ms.assert_called_once_with(2.5)
+
+
+class TestBannedMessage(unittest.TestCase):
+    """403 封禁文案识别：账号级封禁不续期、不重登、不重试。"""
+
+    def test_detect_keywords(self):
+        self.assertTrue(vc._is_banned_message("账户已被封禁，无法进行编辑操作"))
+        self.assertTrue(vc._is_banned_message("Account banned"))
+        self.assertFalse(vc._is_banned_message("非法的客户端，请下载官方版本"))
+        self.assertFalse(vc._is_banned_message(""))
+
+    def test_run_one_task_403_banned_stops(self):
+        auth = {"token": "tok", "refreshToken": "r", "deviceCode": "d",
+                "clientCode": "c", "nickname": "", "from": "cache"}
+        resp = {"http_code": 403, "json": {
+            "status": "fail", "message": "账户已被封禁，无法进行编辑操作"}}
+        with mock.patch.object(vc, "ensure_token", return_value=auth), \
+             mock.patch.object(vc, "api_post", return_value=resp), \
+             mock.patch.object(vc, "do_refresh") as dr, \
+             mock.patch.object(vc, "do_login") as ml:
+            result = vc.run_one_task(mock.MagicMock(), "a@x.com", "pw", 30, False)
+        self.assertFalse(result["success"])
+        self.assertIn("封禁", result["error"])
+        self.assertIn("申诉", result["error"])
+        dr.assert_not_called()
+        ml.assert_not_called()
+
+    def test_cf_intercept_with_banned_word_not_account_ban(self):
+        # Cloudflare 的 IP 封禁页可能含 banned，但不是站点账号封禁，不能误判
+        auth = {"token": "tok", "refreshToken": "r", "deviceCode": "d",
+                "clientCode": "c", "nickname": "", "from": "cache"}
+        session = mock.MagicMock()
+        session.post.return_value = _html_resp(
+            403, body="<html>Error 1006: Your IP has been banned by Cloudflare</html>")
+        with mock.patch.object(vc, "ensure_token", return_value=auth), \
+             mock.patch.object(vc.time, "sleep"):
+            result = vc.run_one_task(session, "a@x.com", "pw", 30, False)
+        self.assertFalse(result["success"])
+        self.assertIn("Cloudflare", result["error"])
+        self.assertNotIn("账号已被封禁", result["error"])
+
+
+class TestBannedAccountPaths(unittest.TestCase):
+    """登录/续期路径的 403 封禁也要短路，不再继续发登录请求。"""
+
+    def setUp(self):
+        self._orig_file = vc.TOKEN_CACHE_FILE
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        self._tmp_path = path
+        vc.TOKEN_CACHE_FILE = vc.Path(path)
+
+    def tearDown(self):
+        vc.TOKEN_CACHE_FILE = self._orig_file
+        if os.path.exists(self._tmp_path):
+            os.remove(self._tmp_path)
+
+    @staticmethod
+    def _banned_resp():
+        return {"http_code": 403, "is_json": True,
+                "json": {"status": "fail",
+                         "message": "账户已被封禁，无法进行编辑操作"}}
+
+    def test_login_403_banned_returns_hint(self):
+        with mock.patch.object(vc, "api_post", return_value=self._banned_resp()):
+            result = vc.do_login(mock.MagicMock(), "a@x.com", "pw", 30)
+        self.assertIn("封禁", result["error"])
+        self.assertIn("申诉", result["error"])
+
+    def test_refresh_403_banned_raises(self):
+        entry = {"refreshToken": "r", "deviceCode": "d", "clientCode": "c"}
+        with mock.patch.object(vc, "api_post", return_value=self._banned_resp()):
+            with self.assertRaises(vc.BannedAccountError) as cm:
+                vc.do_refresh(mock.MagicMock(), entry, 30)
+        self.assertIn("封禁", str(cm.exception))
+
+    def test_ensure_token_refresh_banned_skips_login(self):
+        token = TestJwtExp._make_jwt({"exp": int(time.time()) + 3600})
+        vc.write_token_cache("a@x.com", {"token": token, "refreshToken": "r",
+                                         "deviceCode": "d", "clientCode": "c"})
+        with mock.patch.object(vc, "do_refresh",
+                               side_effect=vc.BannedAccountError("账号已被封禁 (HTTP 403)")), \
+             mock.patch.object(vc, "do_login") as ml:
+            auth = vc.ensure_token(mock.MagicMock(), "a@x.com", "pw", 30)
+        self.assertIn("封禁", auth["error"])
+        ml.assert_not_called()
+
+    def test_do_login_regenerates_when_only_one_code_present(self):
+        resp = {"http_code": 200, "json": {
+            "status": "success",
+            "data": {"token": "t", "refreshToken": "r", "user": {"name": "n"}}}}
+        with mock.patch.object(vc, "api_post", return_value=resp), \
+             mock.patch.object(vc, "new_device_identity",
+                               return_value=("new-d", "new-c")) as mi:
+            entry = vc.do_login(mock.MagicMock(), "a@x.com", "pw", 30,
+                                device_code="old-d", client_code="")
+        mi.assert_called_once()
+        self.assertEqual(entry["deviceCode"], "new-d")
+        self.assertEqual(entry["clientCode"], "new-c")
+
+
+class TestDomainSelection(unittest.TestCase):
+    """主站 .com 优先，遇 CF 挑战/预热失败自动切首选备胎 .work；显式配置不回退。"""
+
+    def setUp(self):
+        self._orig_base = vc.BASE_URL
+        self._orig_api = vc.API_BASE
+
+    def tearDown(self):
+        vc.BASE_URL = self._orig_base
+        vc.API_BASE = self._orig_api
+
+    def test_default_constants(self):
+        self.assertEqual(vc.PRIMARY_BASE_URL, "https://www.vikacg.com")
+        self.assertEqual(vc.BACKUP_BASE_URL, "https://www.vikacg.work")
+        self.assertEqual(vc.BASE_URL_CANDIDATES,
+                         ("https://www.vikacg.com", "https://www.vikacg.work"))
+
+    def test_set_base_url_updates_api_and_referer(self):
+        vc.set_base_url("https://www.vikacg.com")
+        self.assertEqual(vc.API_BASE, "https://www.vikacg.com/api/vikacg/v1")
+        with mock.patch.object(vc, "cffi_requests", None):
+            headers = vc.build_headers("d", "c")
+        self.assertEqual(headers["Referer"], "https://www.vikacg.com/")
+        self.assertEqual(headers["Origin"], "https://www.vikacg.com")
+
+    def test_falls_back_to_backup_when_primary_fails(self):
+        seen = []
+
+        def fake_warmup(session, timeout):
+            seen.append(vc.BASE_URL)
+            return len(seen) == 2  # 主站失败、备胎成功
+
+        with mock.patch.object(vc, "warmup_session", side_effect=fake_warmup):
+            vc.choose_base_url(mock.MagicMock(), 30)
+        self.assertEqual(seen, [vc.PRIMARY_BASE_URL, vc.BACKUP_BASE_URL])
+        self.assertEqual(vc.BASE_URL, vc.BACKUP_BASE_URL)
+        self.assertEqual(vc.API_BASE, vc.BACKUP_BASE_URL + "/api/vikacg/v1")
+
+    def test_primary_success_keeps_com(self):
+        with mock.patch.object(vc, "warmup_session", return_value=True) as mw:
+            vc.choose_base_url(mock.MagicMock(), 30)
+        self.assertEqual(vc.BASE_URL, vc.PRIMARY_BASE_URL)
+        mw.assert_called_once()
+
+    def test_explicit_url_no_fallback(self):
+        with mock.patch.object(vc, "warmup_session", return_value=False) as mw:
+            vc.choose_base_url(mock.MagicMock(), 30, "https://example.com")
+        self.assertEqual(vc.BASE_URL, "https://example.com")
+        self.assertEqual(vc.API_BASE, "https://example.com/api/vikacg/v1")
+        mw.assert_called_once()
+
+
+class TestDeviceIdentityFormat(unittest.TestCase):
+    def test_device_code_hex_and_client_code_uuid(self):
+        device_code, client_code = vc.new_device_identity()
+        self.assertRegex(device_code, r"^[0-9a-f]{32}$")
+        self.assertRegex(
+            client_code,
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+
+class TestStartupDelay(unittest.TestCase):
+    """启动随机延迟：默认 2~30 分钟，可通过 VIKACG_RANDOM_DELAY 关闭。"""
+
+    def test_default_range_and_sleep(self):
+        with mock.patch.dict(os.environ, {"VIKACG_RANDOM_DELAY": ""}, clear=False), \
+             mock.patch.object(vc.random, "randint", return_value=734) as mr, \
+             mock.patch.object(vc.time, "sleep") as ms, \
+             mock.patch("builtins.print"):
+            delay = vc.random_startup_delay()
+        self.assertEqual(delay, 734)
+        mr.assert_called_once_with(*vc.STARTUP_DELAY_RANGE)
+        self.assertEqual(vc.STARTUP_DELAY_RANGE, (120, 1800))
+        ms.assert_called_once_with(734)
+
+    def test_disable_values_skip_sleep(self):
+        for value in ("0", "off", "false", "none", "OFF"):
+            with mock.patch.dict(os.environ, {"VIKACG_RANDOM_DELAY": value}, clear=False), \
+                 mock.patch.object(vc.time, "sleep") as ms, \
+                 mock.patch("builtins.print"):
+                delay = vc.random_startup_delay()
+            self.assertEqual(delay, 0, value)
+            ms.assert_not_called()
+
+    def test_invalid_value_uses_default_range(self):
+        with mock.patch.dict(os.environ, {"VIKACG_RANDOM_DELAY": "abc"}, clear=False), \
+             mock.patch.object(vc.random, "randint", return_value=120) as mr, \
+             mock.patch.object(vc.time, "sleep") as ms, \
+             mock.patch("builtins.print"):
+            delay = vc.random_startup_delay()
+        self.assertEqual(delay, 120)
+        mr.assert_called_once_with(120, 1800)
+        ms.assert_called_once_with(120)
+
+
 if __name__ == "__main__":
     unittest.main()

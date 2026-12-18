@@ -3,13 +3,16 @@
 new Env('维咔VikACG签到');
 cron: 23 8 * * *
 
-维咔VikACG（www.vikacg.work，V站）每日钱包签到领积分，纯 API 免验证码。
-流程：账密登录换 JWT 双 token（30 天）→ 每日签到（userMission）→ 青龙 notify.py 推送。
+维咔VikACG（主站 www.vikacg.com，V站；主站被 Cloudflare 挑战时自动回退首选备胎 www.vikacg.work）每日钱包签到领积分，纯 API 免验证码。
+流程：首页预热拿 Cookie → 账密登录换 JWT 双 token（30 天）→ 每日签到（userMission）→ 青龙 notify.py 推送。
 登录态（token + 设备指纹）按账号本地缓存复用：缓存有效直接签到；401 先用 refreshToken
 静默续期、失败才重新账密登录（缓存只存凭证不存密码，原子写 + 0600 收口）。设备指纹
-（X-Device-Code）与 token 绑定且随缓存持久化，避免每次运行换设备触发风控。
+（X-Device-Code）与 token 绑定且随缓存持久化，重登时也复用旧指纹，避免换设备触发风控。
+请求前先以文档导航方式访问首页，让 Cloudflare/站点 Cookie 正常落入同一会话；请求头
+由 curl_cffi 的 Chrome impersonate 统一提供，保证 UA / Client Hints / TLS 指纹版本一致；
+预热与接口请求之间带随机停顿，避免机械节奏。
 连接类网络异常（超时/被掐/代理失败）与 Cloudflare 人机校验页自动重试 2 次并分类报错；
-业务 4xx/5xx 不重试。
+业务 4xx/5xx 不重试；403 且命中封禁文案时直接判定账号被封禁，不续期、不重登。
 
 为什么用 curl_cffi（2026-11-29 实测结论，推翻了此前「出口 IP 被风控」的判断）：
 同一个代理出口 IP 下，requests 20/20 全 403「Just a moment...」，curl_cffi(chrome) 45/45
@@ -17,7 +20,7 @@ cron: 23 8 * * *
 只换客户端 TLS 指纹就通，说明 CF 判定依据是 TLS 指纹而非出口 IP。因此请求栈必须用
 curl_cffi 的 Chrome 指纹；未安装时回退 requests，但代理路由会退回 100% 403，只作兜底。
 
-接口探测结论（2026-10-07，源自前端 Nuxt bundle 逆向 + 真机验证）：
+接口探测结论（2026-10-07 初探 + 2026-12-19 前端 bundle 复核）：
   POST /api/vikacg/v1/login          {"account","password","platform":"web"} → data.token/refreshToken
   POST /api/vikacg/v1/userMission    {} + Bearer → 200 签到成功 / 409「用户今天已签到」（幂等）
                                      幂等判定为双门槛：HTTP 409 且命中已签关键词才算已签，
@@ -25,6 +28,8 @@ curl_cffi 的 Chrome 指纹；未安装时回退 requests，但代理路由会�
   POST /api/vikacg/v1/refreshToken   {"refreshToken":...} → 换发新双 token
   服务端校验浏览器特征头（Sec-Fetch-* 等），缺失报「非法的客户端，请下载官方版本」——
   因此请求头必须完整模拟浏览器（含 Sec-Fetch-Site/Mode/Dest、Sec-Ch-Ua*、X-Client-Name 等）。
+  前端 X-Device-Code 取 FingerprintJS visitorId（32 位十六进制，取不到回退 UUIDv4），
+  X-Client-Code 为持久化 UUIDv4；两者由前端 personaStore 缓存在本地并随每次请求发送。
 
 环境变量：
   VIKACG_ACCOUNTS        账号：邮箱#密码（多账号用 & 或换行分隔）
@@ -37,12 +42,15 @@ curl_cffi 的 Chrome 指纹；未安装时回退 requests，但代理路由会�
                          代理才直连；设 none/direct 表示强制直连。直连路由在 curl_cffi 下
                          约 50% 成功率（成片 SSLError），所以代理优先、直连兜底
   VIKACG_INSECURE        true/false 跳过 TLS 证书校验（自签代理场景），默认 false
-  VIKACG_BASE_URL        站点地址，默认 https://www.vikacg.work（备用域名时改）
+  VIKACG_RANDOM_DELAY    设为 0/off/false/none 可跳过启动随机延迟（默认随机 2~30 分钟）
+  VIKACG_BASE_URL        站点地址；不设时默认先试主站 https://www.vikacg.com，
+                         被 Cloudflare 挑战/不可用时自动回退 https://www.vikacg.work
 作者: zephyr_xiao
 """
 import base64
 import json
 import os
+import random
 import re
 import socket
 import sys
@@ -125,12 +133,23 @@ def send_notify(title: str, content: str) -> bool:
 
 # ============ 常量与环境变量 ============
 
-# 站点主域名已迁移到 .work。旧域名 www.vikacg.cc 会 308 跳转，而 curl/requests 跨域
-# 重定向时会按安全策略剥离 Authorization 头，签到请求会收到 401「需要认证令牌」；
-# 登录本身不需要鉴权头，所以表现为「能登录、签到却 401」。必须直连当前主域名。
-BASE_URL = os.getenv("VIKACG_BASE_URL", "https://www.vikacg.work").rstrip("/")
+# 站点是多域名架构：主站 www.vikacg.com，首选备胎 www.vikacg.work（大屏版「寻路指示牌」）。
+# 主站经代理访问可能触发 Cloudflare Managed Challenge（403 + Cf-Mitigated: challenge），
+# 此时自动回退到备胎站；两个域名跨域跳转会剥离 Authorization 头，所以必须直接用选定域名，
+# 不能依赖 308 重定向。
+PRIMARY_BASE_URL = "https://www.vikacg.com"
+BACKUP_BASE_URL = "https://www.vikacg.work"
+BASE_URL_CANDIDATES = (PRIMARY_BASE_URL, BACKUP_BASE_URL)
+BASE_URL = os.getenv("VIKACG_BASE_URL", PRIMARY_BASE_URL).rstrip("/")
 API_BASE = BASE_URL + "/api/vikacg/v1"
 TOKEN_CACHE_FILE = Path(__file__).resolve().parent / "vikacg_token.json"
+
+
+def set_base_url(url: str):
+    """切换当前站点并同步 API 前缀；Referer/Origin 在请求时读取 BASE_URL。"""
+    global BASE_URL, API_BASE
+    BASE_URL = url.rstrip("/")
+    API_BASE = BASE_URL + "/api/vikacg/v1"
 
 # 路由：代理优先、直连兜底。
 # 依据 2026-11-29 实测——curl_cffi+代理 45/45 全 200，curl_cffi 直连约 50%（成片 SSLError，
@@ -141,9 +160,30 @@ GLOBAL_PROXY_KEYS = (
     "HTTP_PROXY", "http_proxy",
     "ALL_PROXY", "all_proxy",
 )
+# 静态浏览器头仅用于 requests 回退路径（无 TLS 指纹模拟，CF 会挑战，只作兜底）。
+# 版本号与 curl_cffi 0.16.3 的 chrome 别名（Chrome 150）保持一致；curl_cffi 路径
+# 不覆盖 UA/Sec-Ch-Ua，由 impersonate 自动提供与 TLS 指纹匹配的头。
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+)
+STATIC_BROWSER_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Sec-Ch-Ua": '"Chromium";v="150", "Not?A_Brand";v="24", "Google Chrome";v="150"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+}
+
+# 预热与首个接口请求之间的随机停顿（秒）：真实浏览器不会页面刚打开就立刻发 XHR
+WARMUP_TO_API_DELAY = (1.5, 4.0)
+
+# 启动后随机等待区间（秒）：2~30 分钟，避开每天固定时刻请求接口
+STARTUP_DELAY_RANGE = (120, 1800)
+DELAY_DISABLE_VALUES = ("0", "off", "false", "none")
+
+# 403 命中这些关键词说明是账号级封禁，而非客户端/令牌问题
+BANNED_KEYWORDS = (
+    "封禁", "被封", "停止为您提供服务", "banned", "suspended",
 )
 
 ALREADY_SIGNED_IN_KEYWORDS = [
@@ -266,6 +306,17 @@ def _is_already_signed_in(msg: str) -> bool:
     return any(kw.lower() in msg.lower() for kw in ALREADY_SIGNED_IN_KEYWORDS)
 
 
+def _is_banned_message(msg: str) -> bool:
+    if not msg:
+        return False
+    return any(kw.lower() in msg.lower() for kw in BANNED_KEYWORDS)
+
+
+def _banned_error_text(msg: str) -> str:
+    return (f"账号已被封禁 (HTTP 403): {msg}"
+            f"（永久封禁无法通过脚本解除，请走站内申诉）")
+
+
 def jwt_exp(token: str) -> int:
     """解析 JWT payload 的 exp（Unix 秒）。非标准 JWT / 解析失败返回 0，由调用方回退 TTL。"""
     try:
@@ -284,6 +335,10 @@ def jwt_exp(token: str) -> int:
 
 class NetworkError(RuntimeError):
     """网络请求重试耗尽后的失败，message 已含分类与排查指引。"""
+
+
+class BannedAccountError(RuntimeError):
+    """续期接口返回 403 封禁：账号级永久封禁，不应再尝试重登。"""
 
 
 # 重试间隔（秒）：连接类异常与 CF 挑战页/网关页共用；正常业务响应（含 4xx/5xx）不重试
@@ -372,12 +427,11 @@ def is_transient_intercept(resp) -> bool:
 
 # 服务端校验浏览器特征头（Sec-Fetch-* 等），缺失报「非法的客户端」，
 # 因此必须完整模拟 Chrome 浏览器请求；X-Client-Name/Architecture 来自前端 bundle 硬编码。
+# UA / Sec-Ch-Ua* 不在这里写死：curl_cffi 路径由 impersonate 自动生成与 TLS 指纹匹配的值；
+# requests 回退路径在 make_session() 里用 STATIC_BROWSER_HEADERS 挂到 session 上。
 BASE_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9",
-    "Sec-Ch-Ua": '"Chromium";v="126", "Google Chrome";v="126", "Not?A_Brand";v="24"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-origin",
@@ -387,14 +441,102 @@ BASE_HEADERS = {
     "Origin": BASE_URL,
 }
 
+# 首页预热用文档导航头；curl_cffi 的 impersonate 默认已带导航头，这里显式写全
+# 是为了让 requests 回退路径也保持同样的页面访问特征。
+WARMUP_HEADERS = {
+    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+               "image/avif,image/webp,*/*;q=0.8"),
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
 
 def build_headers(device_code: str, client_code: str, token: str = "") -> dict:
     headers = dict(BASE_HEADERS)
+    if cffi_requests is not None:
+        # curl_cffi 的 impersonate 默认会带导航专属头（Sec-Fetch-User、
+        # Upgrade-Insecure-Requests、Cache-Control），XHR/fetch 请求不该出现它们；
+        # 传 None 让 curl_cffi 从默认头里删掉对应项。
+        headers.update({
+            "Sec-Fetch-User": None,
+            "Upgrade-Insecure-Requests": None,
+            "Cache-Control": None,
+        })
     headers["X-Device-Code"] = device_code
     headers["X-Client-Code"] = client_code
     if token:
         headers["Authorization"] = "Bearer " + token
     return headers
+
+
+def warmup_session(session, timeout: int, base_url: str = "") -> bool:
+    """签到前以文档导航方式访问首页，让 CF/站点 Cookie 落入同一 Session。
+
+    真实浏览器总是先加载页面再触发 XHR；失败不阻断后续签到（站点可能不要求 Cookie），
+    但会打印告警方便排查。返回是否预热成功。
+    """
+    target = (base_url or BASE_URL).rstrip("/")
+    try:
+        resp = session.get(target + "/", headers=WARMUP_HEADERS, timeout=timeout)
+    except NETWORK_ERRORS as e:
+        print(f"⚠️ 首页预热失败（{describe_network_error(e)}），继续尝试后续流程")
+        return False
+    except Exception as e:
+        print(f"⚠️ 首页预热异常（{type(e).__name__}: {e}），继续尝试后续流程")
+        return False
+    if resp.status_code >= 400:
+        if is_transient_intercept(resp):
+            print(f"⚠️ 首页预热命中 Cloudflare 校验/网关拦截页（HTTP {resp.status_code}），"
+                  f"继续尝试后续流程")
+        else:
+            print(f"⚠️ 首页预热返回 HTTP {resp.status_code}，继续尝试后续流程")
+        return False
+    print("🌐 首页预热完成，已建立浏览器会话")
+    return True
+
+
+def choose_base_url(session, timeout: int, explicit_url: str = ""):
+    """选定并预热站点：未显式指定时先试主站 .com，失败自动切首选备胎 .work。
+
+    .com 是主站，但经代理访问可能被 Cloudflare 挑战；备胎 .work 实测可直接 200。
+    显式设置 VIKACG_BASE_URL 时只使用该地址，不自动回退。
+    """
+    if explicit_url:
+        set_base_url(explicit_url)
+        warmup_session(session, timeout)
+        return
+    for candidate in BASE_URL_CANDIDATES:
+        set_base_url(candidate)
+        if warmup_session(session, timeout):
+            return
+        print(f"⚠️ 站点 {candidate} 预热未通过，尝试下一个站点")
+    # 全部失败时回到主站，让后续 API 请求按原逻辑给出明确错误
+    set_base_url(PRIMARY_BASE_URL)
+
+
+def pause_between_warmup_and_api():
+    """预热后随机停顿，避免页面加载与接口请求零间隔的机械节奏。"""
+    time.sleep(random.uniform(*WARMUP_TO_API_DELAY))
+
+
+def random_startup_delay() -> int:
+    """启动后随机等待 2~30 分钟再发请求，避免每天固定时刻访问接口。
+
+    环境变量 VIKACG_RANDOM_DELAY 设为 0/off/false/none 可跳过等待（调试用）。
+    返回实际等待秒数。
+    """
+    raw = (os.getenv("VIKACG_RANDOM_DELAY") or "").strip().lower()
+    if raw in DELAY_DISABLE_VALUES:
+        print("⏳ 已跳过随机启动延迟（VIKACG_RANDOM_DELAY）")
+        return 0
+    delay = random.randint(*STARTUP_DELAY_RANGE)
+    print(f"⏳ 随机延迟 {delay} 秒（约 {delay / 60:.1f} 分钟）后开始请求，避开固定时刻")
+    time.sleep(delay)
+    return delay
 
 
 def api_post(session, path: str, payload: dict, device_code: str,
@@ -431,6 +573,7 @@ def api_post(session, path: str, payload: dict, device_code: str,
         break
     try:
         data = resp.json()
+        is_json = True
     except Exception:
         raw = resp.text or ""
         if is_cf_challenge(resp):
@@ -441,7 +584,10 @@ def api_post(session, path: str, payload: dict, device_code: str,
         else:
             hint = "非 JSON 响应"
         data = {"status": "fail", "message": f"[{hint}] {clean_error_text(raw)}"}
-    return {"http_code": resp.status_code, "json": data if isinstance(data, dict) else {}}
+        is_json = False
+    return {"http_code": resp.status_code,
+            "json": data if isinstance(data, dict) else {},
+            "is_json": is_json}
 
 
 # ============ 会话与双路由 ============
@@ -463,11 +609,12 @@ def make_session(proxy: str = ""):
             from curl_cffi.const import CurlOpt
             kwargs["curl_options"] = {CurlOpt.IPRESOLVE: 1}
         session = cffi_requests.Session(**kwargs)
-        session.headers.update({"User-Agent": USER_AGENT})
+        # 不覆盖 User-Agent / Sec-Ch-Ua：让 impersonate 自带的头与 TLS 指纹同源，
+        # 避免 UA/Client Hints 与 TLS 指纹的 Chrome 版本不一致。
         return session
 
     session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
+    session.headers.update(STATIC_BROWSER_HEADERS)
     session.verify = verify
     session.trust_env = False
     if proxy:
@@ -489,7 +636,7 @@ class FailoverSession:
 
     主路由默认代理（curl_cffi 下 100% 通），备用路由直连（约 50%，靠重试自愈）；
     显式 VIKACG_PROXY=none 时只有直连、无备用。代理临时挂掉时切直连，避免整轮任务失败。
-    只接管 post()，其余行为由内层 Session 决定。
+    接管 post()/get()，其余行为由内层 Session 决定。
     """
 
     def __init__(self, primary, fallback=None, primary_desc: str = "", fallback_desc: str = ""):
@@ -499,16 +646,23 @@ class FailoverSession:
         self.fallback_desc = fallback_desc
         self.switched = False
 
-    def post(self, url, **kwargs):
+    def _send(self, method: str, url, **kwargs):
+        if self.switched and self.fallback is not None:
+            return getattr(self.fallback, method)(url, **kwargs)
         try:
-            return self.primary.post(url, **kwargs)
+            return getattr(self.primary, method)(url, **kwargs)
         except NETWORK_ERRORS:
             if self.fallback is None:
                 raise
-            if not self.switched:
-                self.switched = True
-                print(f"           🔀 {self.primary_desc}不可用，本次运行改用{self.fallback_desc}")
-            return self.fallback.post(url, **kwargs)
+            self.switched = True
+            print(f"           🔀 {self.primary_desc}不可用，本次运行改用{self.fallback_desc}")
+            return getattr(self.fallback, method)(url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self._send("post", url, **kwargs)
+
+    def get(self, url, **kwargs):
+        return self._send("get", url, **kwargs)
 
 
 # ============ 凭证缓存（只存凭证与设备指纹，绝不存密码） ============
@@ -572,13 +726,20 @@ def cached_token_usable(entry: dict) -> bool:
 # ============ 认证链 ============
 
 def new_device_identity() -> tuple:
-    """生成新设备指纹（站点前端即为随机 UUIDv4，持久化后复用以稳定风控画像）。"""
-    return str(uuid.uuid4()), str(uuid.uuid4())
+    """生成新设备指纹：deviceCode 仿 FingerprintJS visitorId（32 位十六进制），
+    clientCode 为 UUIDv4（与站点前端 personaStore 的两种标识格式一致）。"""
+    return uuid.uuid4().hex, str(uuid.uuid4())
 
 
-def do_login(session, account: str, password: str, timeout: int) -> dict:
-    """账密登录。成功返回缓存 entry，失败返回 {"error": ...}（含网络重试耗尽）。"""
-    device_code, client_code = new_device_identity()
+def do_login(session, account: str, password: str, timeout: int,
+             device_code: str = "", client_code: str = "") -> dict:
+    """账密登录。成功返回缓存 entry，失败返回 {"error": ...}（含网络重试耗尽）。
+
+    传入已有 device_code/client_code 时复用旧设备指纹：同一账号反复重登却换设备
+    是典型的风控信号；只有缓存里没有指纹时才生成新的一对。
+    """
+    if not device_code or not client_code:
+        device_code, client_code = new_device_identity()
     try:
         r = api_post(session, "/login",
                      {"account": account, "password": password, "platform": "web"},
@@ -596,6 +757,8 @@ def do_login(session, account: str, password: str, timeout: int) -> dict:
             "nickname": ((d.get("user") or {}).get("name") or ""),
         }
     msg = data.get("message") or data.get("statusMessage") or ""
+    if r["http_code"] == 403 and r.get("is_json", True) and _is_banned_message(msg):
+        return {"error": _banned_error_text(msg)}
     return {"error": f"登录失败 (HTTP {r['http_code']}): {msg or str(data)[:200]}"}
 
 
@@ -618,6 +781,9 @@ def do_refresh(session, entry: dict, timeout: int) -> dict:
     except Exception:
         return None
     data = r["json"]
+    msg = data.get("message") or data.get("statusMessage") or ""
+    if r["http_code"] == 403 and r.get("is_json", True) and _is_banned_message(msg):
+        raise BannedAccountError(_banned_error_text(msg))
     if r["http_code"] == 200 and data.get("status") == "success" and (data.get("data") or {}).get("token"):
         d = data["data"]
         entry["token"] = d["token"]
@@ -638,15 +804,17 @@ def ensure_token(session, account: str, password: str, timeout: int) -> dict:
     if entry.get("refreshToken"):
         try:
             refreshed = do_refresh(session, entry, timeout)
-        except NetworkError as e:
+        except (NetworkError, BannedAccountError) as e:
             return {"error": str(e)}
         if refreshed:
             refreshed.pop("from", None)
             write_token_cache(account, refreshed)
             return {**refreshed, "from": "refresh"}
 
-    # 续期失败 / 无缓存 → 完整账密登录
-    result = do_login(session, account, password, timeout)
+    # 续期失败 / 无缓存 → 完整账密登录（带上缓存里的旧设备指纹，避免换设备）
+    result = do_login(session, account, password, timeout,
+                      device_code=entry.get("deviceCode") or "",
+                      client_code=entry.get("clientCode") or "")
     if result.get("error"):
         return result
     write_token_cache(account, result)
@@ -685,14 +853,16 @@ def run_one_task(session, account: str, password: str, timeout: int, debug: bool
         print("           🔄 登录态失效，尝试续期/重新登录...")
         try:
             refreshed = do_refresh(session, auth, timeout)
-        except NetworkError as e:
+        except (NetworkError, BannedAccountError) as e:
             return {"success": False, "error": str(e)}
         if refreshed:
             refreshed.pop("from", None)
             write_token_cache(account, refreshed)
             auth = refreshed
         else:
-            auth = do_login(session, account, password, timeout)
+            auth = do_login(session, account, password, timeout,
+                            device_code=auth.get("deviceCode") or "",
+                            client_code=auth.get("clientCode") or "")
             if auth.get("error"):
                 return {"success": False, "error": "续期失败且重登失败: " + auth["error"]}
             write_token_cache(account, auth)
@@ -728,6 +898,8 @@ def run_one_task(session, account: str, password: str, timeout: int, debug: bool
         verdict = "今日已签到" if _is_already_signed_in(message) else "签到成功"
         return {"success": True, "message": verdict + who + ("：" + summary if summary else "")}
 
+    if http_code == 403 and result.get("is_json", True) and _is_banned_message(message):
+        return {"success": False, "error": _banned_error_text(message)}
     if http_code == 401:
         return {"success": False, "error": "未登录或登录已过期 (HTTP 401)"}
     if http_code >= 500:
@@ -768,6 +940,8 @@ def main():
         sys.exit(1)
 
     print(f"📋 共发现 {len(accounts)} 个账号\n")
+    # 启动随机延迟：在真正发请求前打散固定时刻特征（账号校验通过后再等待）
+    random_startup_delay()
     # 主路由优先、备用路由兜底；备用为空则不切换（如显式强制直连）
     fallback_proxy, fallback_desc = resolve_fallback_proxy(proxy)
     if proxy:
@@ -776,6 +950,12 @@ def main():
         primary_desc = "直连"
     fallback = make_session(fallback_proxy) if fallback_proxy else None
     session = FailoverSession(make_session(proxy), fallback, primary_desc, fallback_desc)
+    # 先访问首页建立浏览器会话（Cookie 落入同一 Session），再按拟人节奏进入签到；
+    # 未显式指定站点时先试主站 .com，遇 CF 挑战自动切首选备胎 .work
+    explicit_base = (os.getenv("VIKACG_BASE_URL") or "").strip()
+    choose_base_url(session, timeout, explicit_base)
+    print(f"🌐 当前站点: {BASE_URL}")
+    pause_between_warmup_and_api()
 
     results, success_cnt = [], 0
     for idx, (account, password) in enumerate(accounts, 1):
