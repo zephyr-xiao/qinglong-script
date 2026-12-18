@@ -796,7 +796,7 @@ class MeasurementWarningTest(unittest.TestCase):
 # ---------------------------------------------------------------- 成长值延迟入账
 
 class GrowthPendingTest(unittest.TestCase):
-    """current_value 对当天每日成长的入账有延迟，要按明细补计。"""
+    """每日成长入账延迟：明细已记但 current_value 滞后，或明细整条未插入。"""
 
     def test_settle_adds_pending_daily_growth(self):
         today = mod.datetime.now().strftime("%Y-%m-%d")
@@ -815,26 +815,57 @@ class GrowthPendingTest(unittest.TestCase):
                 ],
             }],
         })
-        value, pending = mod.settle_growth(client, 0)
-        self.assertEqual((value, pending), (50678, 30))
+        value, pending, source = mod.settle_growth(client, 0)
+        self.assertEqual((value, pending, source), (50678, 30, "ledger"))
 
     def test_settle_no_pending_when_already_credited(self):
-        # 已入账时 current_value 高于 history_value，不该再去翻明细
+        # 当天明细已入账：current_value 高于 history_value，不该再补
+        today = mod.datetime.now().strftime("%Y-%m-%d")
         client = FakeClient({
             mod.API_GROWTH: [{
                 "errno": 0,
-                "level_info": {"current_value": 50678, "history_value": 50658},
+                "level_info": {"current_value": 50803, "history_value": 50783},
+                "current_product_v2": {"product_type": "vip2_1y_auto"},
+            }],
+            mod.API_GROWTH_LIST: [{
+                "error_code": 0,
+                "level_list_infos": [
+                    {"timestr": today + " 01:00:00",
+                     "title": "会员成长体系会员每日成长", "type": 1, "value": 30},
+                ],
             }],
         })
-        value, pending = mod.settle_growth(client, 0)
-        self.assertEqual((value, pending), (50678, 0))
+        value, pending, source = mod.settle_growth(client, 0)
+        self.assertEqual((value, pending, source), (50803, 0, ""))
 
-    def test_settle_ignores_old_daily_record(self):
-        # 明细里只有昨天的每日成长时不能拿来补
+    def test_settle_estimates_when_today_record_missing(self):
+        # 复现 2026-12-19：当天每日成长明细还没插入，current 与 history 同步
         client = FakeClient({
             mod.API_GROWTH: [{
                 "errno": 0,
-                "level_info": {"current_value": 50648, "history_value": 50658},
+                "level_info": {"current_value": 50773, "history_value": 50753},
+                "current_product_v2": {"product_type": "vip2_1y_auto"},
+            }],
+            mod.API_GROWTH_LIST: [{
+                "error_code": 0,
+                "level_list_infos": [
+                    {"timestr": "2000-01-01 05:23:05", "title": "成长值奖励",
+                     "type": 1, "value": 5},
+                    {"timestr": "2000-01-01 01:00:00",
+                     "title": "会员成长体系会员每日成长", "type": 1, "value": 30},
+                ],
+            }],
+        })
+        value, pending, source = mod.settle_growth(client, 0)
+        self.assertEqual((value, pending, source), (50803, 30, "estimate"))
+
+    def test_settle_no_estimate_when_membership_inactive(self):
+        # 非会员没有每日成长，不能拿历史记录去预估
+        client = FakeClient({
+            mod.API_GROWTH: [{
+                "errno": 0,
+                "level_info": {"current_value": 50773, "history_value": 50753},
+                "current_product_v2": {},
             }],
             mod.API_GROWTH_LIST: [{
                 "error_code": 0,
@@ -844,15 +875,15 @@ class GrowthPendingTest(unittest.TestCase):
                 ],
             }],
         })
-        value, pending = mod.settle_growth(client, 0)
-        self.assertEqual((value, pending), (50648, 0))
+        value, pending, source = mod.settle_growth(client, 0)
+        self.assertEqual((value, pending, source), (50773, 0, ""))
 
     def test_settle_keeps_fallback_when_value_invalid(self):
         client = FakeClient({
             mod.API_GROWTH: [{"errno": 0, "level_info": {"current_value": "bad"}}],
         })
-        value, pending = mod.settle_growth(client, 50648)
-        self.assertEqual((value, pending), (50648, 0))
+        value, pending, source = mod.settle_growth(client, 50648)
+        self.assertEqual((value, pending, source), (50648, 0, ""))
 
     def test_run_account_reports_settled_growth(self):
         # 复现 2026-12-17：读到的 50648 少算了当天每日成长 +30，应为 50678
@@ -889,10 +920,56 @@ class GrowthPendingTest(unittest.TestCase):
         self.assertEqual(report["growth_after"], 50678)
         self.assertEqual(report["growth_delta"], 62)
         self.assertEqual(report["growth_pending"], 30)
+        self.assertEqual(report["growth_pending_source"], "ledger")
         self.assertTrue(report["ok"])
         title, content = mod.build_message(report)
         self.assertIn("50616 → 50678（+62）", content)
         self.assertIn("每日成长 +30", content)
+        self.assertIn("按当天明细补计", content)
+
+    def test_run_account_reports_estimated_pending_growth(self):
+        # 复现 2026-12-19：05:24 跑完时当天每日成长明细还没出现，应为 50740 → 50803
+        config = mod.load_config()
+        config["cookie"] = "BDUSS=test"
+        config["modules"] = {key: False for key in config["modules"]}
+        config["modules"]["pc"] = True
+        client = FakeClient({
+            mod.API_LOGIN: [{"errno": 0,
+                             "login_info": {"uk": 42, "username": "张三"}}],
+            mod.API_GROWTH: [
+                {"errno": 0, "level_info": {"current_value": 50740,
+                                            "history_value": 50720},
+                 "current_product_v2": {"product_type": "vip2_1y_auto"}},
+                {"errno": 0, "level_info": {"current_value": 50773,
+                                            "history_value": 50753},
+                 "current_product_v2": {"product_type": "vip2_1y_auto"}},
+                {"errno": 0, "level_info": {"current_value": 50773,
+                                            "history_value": 50753},
+                 "current_product_v2": {"product_type": "vip2_1y_auto"}},
+            ],
+            mod.API_SIGNIN: [{"errno": 0}],
+            mod.API_GROWTH_LIST: [{
+                "error_code": 0,
+                "level_list_infos": [
+                    {"timestr": "2000-01-01 01:00:00",
+                     "title": "会员成长体系会员每日成长", "type": 1, "value": 30},
+                ],
+            }],
+        })
+        with mock.patch.object(mod, "BaiduClient", return_value=client), \
+                mock.patch.object(mod, "resolve_cuid", return_value="dev"):
+            report = mod.run_account("BDUSS=test", 1, config)
+
+        self.assertEqual(report["growth_before"], 50740)
+        self.assertEqual(report["growth_after"], 50803)
+        self.assertEqual(report["growth_delta"], 63)
+        self.assertEqual(report["growth_pending"], 30)
+        self.assertEqual(report["growth_pending_source"], "estimate")
+        self.assertTrue(report["ok"])
+        title, content = mod.build_message(report)
+        self.assertIn("50740 → 50803（+63）", content)
+        self.assertIn("每日成长 +30", content)
+        self.assertIn("按前一日明细预估补计", content)
 
     def test_run_account_ledger_failure_only_warns(self):
         config = mod.load_config()
