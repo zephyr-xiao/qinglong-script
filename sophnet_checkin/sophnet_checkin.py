@@ -10,7 +10,7 @@ SophNet(www.sophnet.com) 福利中心每日签到，签到领 Token 奖励。
   SOPHNET_REFRESH_TOKEN   必填，refreshToken，多账号用 & 或换行分隔
   SOPHNET_NOTIFY          true/false  默认 true，是否调用 notify.py 推送
   SOPHNET_NOTIFY_ONLY_FAIL true/false 默认 false，全成功时静默（需 NOTIFY=true 生效）
-  SOPHNET_INTERACT        true/false  默认 false，是否把「使用bot交互N分钟」任务做到发奖
+  SOPHNET_INTERACT        true/false  默认 true，是否把「使用bot交互N分钟」任务做到发奖
   SOPHNET_TIMEOUT         秒          默认 30，HTTP 超时
   SOPHNET_DEBUG           true/false  默认 false，输出接口响应细节用于排错
   SOPHNET_PROXY           代理地址    默认空，如 http://172.17.0.1:7890
@@ -542,7 +542,7 @@ def main():
     NOTIFY_ONLY_FAIL = env_bool("SOPHNET_NOTIFY_ONLY_FAIL", False)
     TIMEOUT = env_int("SOPHNET_TIMEOUT", 30)
     DEBUG = env_bool("SOPHNET_DEBUG", False)
-    INTERACT = env_bool("SOPHNET_INTERACT", False)
+    INTERACT = env_bool("SOPHNET_INTERACT", True)
 
     print("=" * 60)
     print(f"🚀 {title}  开始执行  {datetime.now():%Y-%m-%d %H:%M:%S}")

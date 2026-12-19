@@ -191,5 +191,26 @@ class TestMaskSecrets(unittest.TestCase):
         self.assertEqual(sp.mask_secrets_in_json(raw), raw)
 
 
+class TestMainInteractDefault(unittest.TestCase):
+    """SOPHNET_INTERACT 未设置时默认开启交互任务，显式 false 可关闭。"""
+
+    def _run_main(self, extra_env):
+        env = {"SOPHNET_REFRESH_TOKEN": "test-token-placeholder",
+               "SOPHNET_NOTIFY": "false"}
+        env.update(extra_env)
+        fake_result = {"success": True, "message": "签到成功", "label": "账号 1"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sp, "run_one_account", return_value=fake_result) as run:
+            with self.assertRaises(SystemExit):
+                sp.main()
+        return run.call_args[0][5]
+
+    def test_interact_enabled_by_default(self):
+        self.assertTrue(self._run_main({}))
+
+    def test_interact_can_be_disabled(self):
+        self.assertFalse(self._run_main({"SOPHNET_INTERACT": "false"}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

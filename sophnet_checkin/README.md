@@ -18,7 +18,7 @@ task sophnet_checkin/sophnet_checkin.py
 | `SOPHNET_PROXY` | 否 | - | HTTP/SOCKS 代理，网络受限时填写；留空则直连，`trust_env` 关闭不读系统代理 |
 | `SOPHNET_NOTIFY` | 否 | `true` | 是否调用青龙 `notify.py` 推送 |
 | `SOPHNET_NOTIFY_ONLY_FAIL` | 否 | `false` | 仅当存在失败时才推送（需 `SOPHNET_NOTIFY=true`） |
-| `SOPHNET_INTERACT` | 否 | `false` | 是否把「使用bot交互 N 分钟」三项任务做到发奖 |
+| `SOPHNET_INTERACT` | 否 | `true` | 是否把「使用bot交互 N 分钟」三项任务做到发奖，设为 `false` 关闭 |
 | `SOPHNET_TIMEOUT` | 否 | `30` | HTTP 超时，单位秒 |
 | `SOPHNET_DEBUG` | 否 | `false` | 输出各接口状态码与响应片段（凭证自动脱敏） |
 
@@ -48,7 +48,7 @@ requests
 
 ## 交互任务（`SOPHNET_INTERACT`）
 
-开启后签到结束会调用交互上报接口，把「使用bot交互 3/10/30 分钟」三项任务（阈值 180/600/1800 秒）做到发奖，合计约 78 万 Token/天。上报秒数取服务端下发的最高 `threshold`，不硬编码。
+默认开启（`SOPHNET_INTERACT=true`），签到结束会调用交互上报接口，把「使用bot交互 3/10/30 分钟」三项任务（阈值 180/600/1800 秒）做到发奖，合计约 78 万 Token/天；设为 `false` 可关闭。上报秒数取服务端下发的最高 `threshold`，不硬编码。
 
 - 服务端限制：单次上报 ≤1800 秒、两次上报间隔 ≥10 秒、每日累计上限 7200 秒；超过最高阈值不产生额外奖励，因此只报到最高档。
 - 三项已领取或当日进度已达标时直接跳过，不发请求，保证幂等。
