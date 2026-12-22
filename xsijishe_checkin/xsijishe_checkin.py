@@ -22,7 +22,7 @@ OCR 使用本地 ddddocr 库，无需部署外部服务。
   SIJISHE_NOTIFY_ONLY_FAIL true/false  默认 false，全部成功时静默
   SIJISHE_PROXY            代理地址    默认空，如 http://172.17.0.1:7890；
                              留空时自动回退青龙全局代理（HTTPS_PROXY/HTTP_PROXY/ALL_PROXY）
-  SIJISHE_HOST             可选，手动锁定签到域名（如 dlsjs.net）；
+  SIJISHE_HOST             可选，手动锁定签到域名（如 xsijishe.net）；
                              留空则使用内置实测可用域名列表，
                              全部失败时再用 Playwright 渲染发布页兜底
   SIJISHE_DEBUG            true/false  默认 false，输出接口响应细节用于排错
@@ -168,7 +168,9 @@ URL_SECCODE_CHECK = "/misc.php?mod=seccode&action=check&inajax=1&modid=member::l
 URL_LOGIN_DO = "/member.php?mod=logging&action=login&loginsubmit=yes&loginhash={loginhash}&inajax=1"
 URL_CHECK_COOKIE = "/home.php?mod=space"
 URL_SIGN_PAGE = "/k_misign-sign.html"
-URL_SIGN_DO = "/k_misign-sign.html?operation=qiandao&format=button&formhash={formhash}&inajax=1&ajaxtarget=midaben_sign"
+# 新版签到插件：签到页表单 POST 到 plugin.php?id=k_misign:sign&operation=qiandao，
+# 请求体只带 formhash，响应为 JSON（见 do_signin）
+URL_SIGN_DO = "/plugin.php?id=k_misign:sign&operation=qiandao"
 
 # OCR 验证码重试次数
 MAX_CAPTCHA_RETRY = 3
@@ -183,6 +185,10 @@ MAX_LOGIN_FAILURES = 2
 # 429 是限流；5xx（含 Cloudflare 的 520~524）是边缘或源站抖动。
 _TRANSIENT_HTTP_STATUS = frozenset({403, 429, 500, 502, 503, 504,
                                     520, 521, 522, 523, 524})
+# 会话层自动重试的状态码：不含 500。站点现在对登录成功响应和登录态页面也返回 HTTP 500，
+# 重试会把一次成功的登录变成多次重复请求（实测后续请求返回 503 System Error）。
+_RETRY_HTTP_STATUS = frozenset({403, 429, 502, 503, 504,
+                                520, 521, 522, 523, 524})
 MAX_TRANSIENT_RETRY = 3                # 单个请求最多尝试次数（含首次）
 TRANSIENT_RETRY_DELAY = (0.8, 1.6)     # 重试前随机退避区间（秒）
 
@@ -195,6 +201,14 @@ GLOBAL_PROXY_KEYS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
 
 class LoginParamError(Exception):
     """登录/签到参数提取失败，疑似域名失效或反爬拦截，应切换备用域名重试。"""
+
+
+class HostLevelError(Exception):
+    """主机级故障（域名跨主机跳转等），应切换备用域名，不能误判为 Cookie 失效。"""
+
+
+class LoginLockedError(Exception):
+    """站点提示密码错误次数过多，账号/IP 被临时锁定，继续换域名只会重复撞墙。"""
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -239,6 +253,49 @@ def rand_sleep(min_ms: int, max_ms: int):
     """随机休眠（毫秒），用于多账号间隔和风控对抗。"""
     ms = random.randint(min_ms, max_ms)
     time.sleep(ms / 1000.0)
+
+
+def _redirected_to_other_host(resp, host: str) -> bool:
+    """判断响应是否被重定向到其他主机（如失效域名 301 到发布页）。"""
+    final_url = getattr(resp, "url", "") or ""
+    if not isinstance(final_url, str) or not final_url:
+        return False
+    try:
+        final_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
+    except Exception:
+        return False
+    return bool(final_host) and final_host != host.lower()
+
+
+def _is_discuz_xml_response(resp) -> bool:
+    """Discuz 的登录成功/失败响应是 HTTP 500 + XML CDATA，属业务结果，不能重试。"""
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        ctype = str(headers.get("content-type", "")).lower()
+    except Exception:
+        ctype = ""
+    if "text/xml" in ctype or "application/xml" in ctype:
+        return True
+    text = getattr(resp, "text", "")
+    return isinstance(text, str) and "<![CDATA[" in text
+
+
+def _is_discuz_system_error(resp) -> bool:
+    """Discuz System Error 页面（本站返回 HTTP 503），重试同一个请求不会恢复。"""
+    text = getattr(resp, "text", "")
+    return isinstance(text, str) and "System Error" in text and "<title>" in text
+
+
+# 访客页面的登录提示标记；已登录页面不会出现这些文案
+_GUEST_PAGE_MARKERS = ("请先登录", "游客您好", "登陆账号")
+
+
+def _is_guest_page(text: str) -> bool:
+    """根据页面文案判断是否处于未登录（访客）状态。"""
+    if any(marker in text for marker in _GUEST_PAGE_MARKERS):
+        return True
+    # Discuz 登录弹窗（签到接口未登录时返回的登录表单）
+    return "用户登录" in text and "loginform" in text
 
 
 # ============================ 账号解析 ============================
@@ -287,11 +344,12 @@ def parse_accounts(raw: str) -> list[dict]:
 
 # ============================ 域名获取 ============================
 
-# 内置候选域名（2026-11-06 实测：均能返回 Discuz 登录参数页，formhash/loginhash 齐全）
-# 顺序按实测稳定性排列：前两个长期在用，后两个作为备用。
+# 内置候选域名（2026-12-22 实测：均能返回 Discuz 登录参数页，formhash/loginhash 齐全）
+# 顺序按实测稳定性排列：主域名优先，其余作为备用。
 KNOWN_HOSTS = [
     "xsijishe.net",
-    "dlsjs.net",
+    "sjsdd.com",
+    "sjsdd.net",
     "sjs66.net",
     "xsijishe.com",
 ]
@@ -299,12 +357,14 @@ KNOWN_HOSTS = [
 # 已失效域名（勿再加入候选，切到它们只会浪费一轮请求）：
 #   sjs96.com / sjs66.com  301 跳转到发布页 47447.net，站点已不在这两个域名上
 #   dlsjs.com              TLS 握手直接 EOF，连不到站点
+#   dlsjs.net              2026-12-22 实测 301 跳转到发布页 47447.net
 #   xsijishe.ink / sjslt.cc 已变成 JS 跳转页，不再提供 Discuz 页面
 #   sjs47.com              DNS 解析与 SSL 握手均失败
 DEAD_HOSTS = [
     "sjs96.com",
     "sjs66.com",
     "dlsjs.com",
+    "dlsjs.net",
     "xsijishe.ink",
     "sjslt.cc",
     "sjs47.com",
@@ -478,7 +538,8 @@ def fetch_login_params(host: str, session: requests.Session, debug: bool) -> tup
             headers={"User-Agent": DEFAULT_UA},
             timeout=15,
         )
-        resp.raise_for_status()
+        if _redirected_to_other_host(resp, host):
+            raise LoginParamError(f"域名 {host} 跳转到 {resp.url}，疑似已失效")
         text = resp.text
         if debug:
             print(f"   [DEBUG] 登录参数页 HTTP {resp.status_code}, 长度 {len(text)}")
@@ -516,6 +577,8 @@ def fetch_login_params(host: str, session: requests.Session, debug: bool) -> tup
 
         # formhash/loginhash 任一缺失 → 疑似域名失效或被反爬拦截
         if not formhash or not loginhash:
+            # 内容不可用时才看 HTTP 状态（403/5xx 由这里抛出，交给上层按主机级故障处理）
+            resp.raise_for_status()
             raise LoginParamError(
                 f"无法提取登录参数（formhash={'有' if formhash else '无'}，"
                 f"loginhash={'有' if loginhash else '无'}），疑似域名或反爬问题"
@@ -668,26 +731,33 @@ def do_login(
             data=payload,
             timeout=15,
         )
-        resp.raise_for_status()
+        if _redirected_to_other_host(resp, host):
+            raise LoginParamError(f"域名 {host} 跳转到 {resp.url}，疑似已失效")
+        text = resp.text
 
-        # Discuz! AJAX 登录返回 CDATA 包裹的 JavaScript
-        m = re.search(r"<!\[CDATA\[(.*?)\]\]>", resp.text)
+        # Discuz! AJAX 登录返回 CDATA 包裹的 JavaScript。
+        # 站点现在登录成功/失败都返回 HTTP 500，必须先解析 CDATA 再看状态码，
+        # 否则成功登录会被 raise_for_status 误判成主机级故障。
+        m = re.search(r"<!\[CDATA\[(.*?)\]\]>", text)
         if not m:
             # 没有 CDATA 说明拿到的不是登录应答（CF 挑战页 / Discuz System Error），
             # 属主机级故障：既不是密码错误，也不该计入登录失败熔断
-            print(f"❌ [登录] 响应格式异常（疑似拦截页）: {resp.text[:200]}")
+            resp.raise_for_status()
+            print(f"❌ [登录] 响应格式异常（疑似拦截页）: {text[:200]}")
             raise LoginParamError("登录响应不是 Discuz 应答，疑似被拦截")
 
-        text = m.group(1)
-        if "欢迎您回来" in text:
+        inner = m.group(1)
+        if "欢迎您回来" in inner:
             # 等级/昵称随站点模板变化，交给 parse_login_welcome 统一提取
-            who = parse_login_welcome(text)
+            who = parse_login_welcome(inner)
             print(f"✅ [登录] 登录成功！{who}" if who else "✅ [登录] 登录成功！")
             return True
+        if "密码错误次数过多" in inner or "分钟后重新登录" in inner:
+            raise LoginLockedError("密码错误次数过多，请 15 分钟后重新登录")
 
-        print(f"❌ [登录] 登录失败，响应: {text[:200]}")
+        print(f"❌ [登录] 登录失败，响应: {inner[:200]}")
         return False
-    except LoginParamError:
+    except (LoginParamError, LoginLockedError):
         raise
     except Exception as e:
         # 主机级故障上抛（上层切换域名重试）；其余按登录失败处理
@@ -768,7 +838,10 @@ def login_with_retry(
 def check_cookie_valid(host: str, session: requests.Session) -> bool:
     """
     访问个人空间页检测 Cookie 是否仍有效。
-    页面含"请先登录"表示已失效。
+
+    站点现在对登录态页面也返回 HTTP 500，因此先按页面内容判断：
+    访客标记 → 失效；已登录页面含退出链接 action=logout → 有效；
+    内容无法判断时再按 HTTP 状态抛主机级错误或视为失效。
     """
     try:
         url = f"https://{host}{URL_CHECK_COOKIE}"
@@ -777,10 +850,15 @@ def check_cookie_valid(host: str, session: requests.Session) -> bool:
             headers={"User-Agent": DEFAULT_UA},
             timeout=15,
         )
-        resp.raise_for_status()
-        if "请先登录" in resp.text:
+        if _redirected_to_other_host(resp, host):
+            raise HostLevelError(f"域名 {host} 跳转到 {resp.url}，疑似已失效")
+        text = resp.text
+        if _is_guest_page(text):
             return False
-        return True
+        if "action=logout" in text:
+            return True
+        resp.raise_for_status()
+        return False
     except Exception as e:
         # 主机级故障上抛（上层会切换域名重试），避免把 403/5xx 误判成 Cookie 失效而删缓存
         if _is_host_level_error(e):
@@ -793,7 +871,10 @@ def check_cookie_valid(host: str, session: requests.Session) -> bool:
 
 def fetch_sign_hash(host: str, session: requests.Session, debug: bool) -> str | None:
     """
-    GET 签到页面，提取 formhash。
+    GET 签到页面，提取新版签到表单的 formhash。
+
+    登录态页面返回 HTTP 500 但 HTML 正常，故先按内容判断登录态与提取 formhash；
+    访客页（游客您好）返回 None 让上层按 Cookie 失效处理。
     """
     try:
         url = f"https://{host}{URL_SIGN_PAGE}"
@@ -805,25 +886,36 @@ def fetch_sign_hash(host: str, session: requests.Session, debug: bool) -> str | 
             },
             timeout=15,
         )
-        resp.raise_for_status()
+        if _redirected_to_other_host(resp, host):
+            raise HostLevelError(f"域名 {host} 跳转到 {resp.url}，疑似已失效")
+        text = resp.text
         if debug:
-            print(f"   [DEBUG] 签到页 HTTP {resp.status_code}, 长度 {len(resp.text)}")
+            print(f"   [DEBUG] 签到页 HTTP {resp.status_code}, 长度 {len(text)}")
 
-        m = re.search(r"formhash=([a-zA-Z0-9]{8})", resp.text)
+        if _is_guest_page(text):
+            print("   ❌ [签到参数] 未登录，Cookie 已失效")
+            return None
+
+        # 新版签到页：<form ... data-sign-form> 里的 formhash；已签到页面没有表单，
+        # 回退到页面内通用 formhash（搜索栏/退出链接里的会话 formhash 相同）
+        m = re.search(
+            r'<form[^>]*data-sign-form[^>]*>.*?name="formhash"\s+value="([a-zA-Z0-9]{8})"',
+            text, re.DOTALL)
+        if not m:
+            m = re.search(r'name="formhash"\s+value="([a-zA-Z0-9]{8})"', text)
+        if not m:
+            m = re.search(r"formhash=([a-zA-Z0-9]{8})", text)
         if m:
             sign_hash = m.group(1)
             if debug:
                 print(f"   [DEBUG] 签到 formhash={sign_hash}")
             return sign_hash
 
-        # 页面含"请先登录" → Cookie 已失效，属于业务失败，不切换域名
-        if "请先登录" in resp.text:
-            print("   ❌ [签到参数] 未登录，Cookie 已失效")
-            return None
-        # 不含 formhash 且未提示未登录 → 疑似当前镜像域名异常，切换备用域名重试
+        # 无 formhash：HTTP 状态异常（503 System Error 等）按主机级故障处理，否则判域名异常
+        resp.raise_for_status()
         print("   ⚠️ [签到参数] 无法提取签到 formhash，疑似域名问题，尝试切换备用域名")
         raise LoginParamError("无法提取签到 formhash")
-    except LoginParamError:
+    except (LoginParamError, HostLevelError):
         raise
     except Exception as e:
         # 主机级故障上抛（上层切换域名重试）；解析类异常返回 None 按业务失败处理
@@ -833,57 +925,83 @@ def fetch_sign_hash(host: str, session: requests.Session, debug: bool) -> str | 
         return None
 
 
+def _format_sign_stats(data: dict) -> str:
+    """从新版签到接口的 JSON 响应提取统计文案。"""
+    parts = []
+    lasted = data.get("lasted")
+    days = data.get("days")
+    mdays = data.get("mdays")
+    rank = data.get("rank")
+    if isinstance(lasted, int) and lasted >= 0:
+        parts.append(f"连续 {lasted} 天")
+    if isinstance(days, int) and days >= 0:
+        parts.append(f"累计 {days} 天")
+    if isinstance(mdays, int) and mdays >= 0:
+        parts.append(f"本月 {mdays} 天")
+    if isinstance(rank, int) and rank > 0:
+        parts.append(f"今日第 {rank} 名")
+    return "  │  ".join(parts)
+
+
 def do_signin(host: str, sign_hash: str, session: requests.Session, debug: bool) -> dict:
     """
-    执行签到请求。返回 {"status": ..., "message": ...}
+    执行新版签到请求。返回 {"status": ..., "message": ...}
 
     status 取值：
-      success    — 签到成功，获得奖励
-      already    — 今日已签到（幂等成功）
-      fail       — 签到失败
+      success       — 签到成功，获得奖励
+      already       — 今日已签到（幂等成功）
+      not_logged_in — 登录态已失效（调用方应清缓存重登）
+      fail          — 签到失败
     """
     try:
-        url = f"https://{host}{URL_SIGN_DO.format(formhash=sign_hash)}"
-        resp = session.get(
+        url = f"https://{host}{URL_SIGN_DO}"
+        resp = session.post(
             url,
             headers={
                 "User-Agent": DEFAULT_UA,
-                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"https://{host}{URL_SIGN_PAGE}",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             },
+            data=f"formhash={sign_hash}",
             timeout=15,
         )
-        resp.raise_for_status()
+        if _redirected_to_other_host(resp, host):
+            raise HostLevelError(f"域名 {host} 跳转到 {resp.url}，疑似已失效")
         text = resp.text
         # 响应原文完整落日志（不截断）：站点会改签到面板文案，
         # 保留原文便于事后核对解析规则是否失效（见 README「已知限制」）。
         print(f"   📥 [签到响应] HTTP {resp.status_code} 原文: {text}")
 
-        # 解析 CDATA 内容
-        m = re.search(r"<!\[CDATA\[(.*?)\]\]>", text, re.DOTALL)
-        inner = m.group(1) if m else text
+        # 新版接口返回 JSON（即使 HTTP 状态异常也先按内容解析，与登录响应同理）
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("code"), str):
+            code = data.get("code")
+            signed = bool(data.get("signed"))
+            message = str(data.get("message") or "").strip()
+            if signed and code in ("ok", "already"):
+                status = "success" if code == "ok" else "already"
+                msg = message or ("签到成功" if status == "success" else "今日已签到")
+                stats = _format_sign_stats(data)
+                if not stats:
+                    stats = fetch_sign_stats(host, session, debug)
+                if stats:
+                    msg += f"\n      📊 {stats}"
+                return {"status": status, "message": msg}
+            snippet = message or re.sub(r"\s+", " ", text).strip()[:100] or "空响应"
+            return {"status": "fail", "message": f"签到失败: {snippet}"}
 
-        # 签到成功（文案取自 2026-11-05 真机响应：<h3>签到成功</h3> +
-        # <p class="con">获得随机奖励 123车票 和 。</p>）
-        if "签到成功" in inner:
-            msg = "签到成功" + parse_sign_reward(inner)
-            # 附加签到统计
-            stats = fetch_sign_stats(host, session, debug)
-            if stats:
-                msg += f"\n      📊 {stats}"
-            return {"status": "success", "message": msg}
-
-        # 今日已签到
-        if "今日已签" in inner:
-            stats = fetch_sign_stats(host, session, debug)
-            msg = "今日已签到"
-            if stats:
-                msg += f"\n      📊 {stats}"
-            return {"status": "already", "message": msg}
-
-        # 其他失败
-        snippet = inner.strip()[:100] if inner.strip() else "空响应"
+        # 非 JSON：登录表单说明 Cookie 失效；其余按 HTTP 状态区分主机级故障
+        if _is_guest_page(text):
+            return {"status": "not_logged_in", "message": "Cookie 已失效"}
+        resp.raise_for_status()
+        snippet = re.sub(r"\s+", " ", text).strip()[:100] or "空响应"
         return {"status": "fail", "message": f"签到失败: {snippet}"}
 
+    except (HostLevelError, LoginLockedError):
+        raise
     except Exception as e:
         # 主机级故障上抛（上层切换域名重试）；其余按签到失败处理
         if _is_host_level_error(e):
@@ -891,25 +1009,11 @@ def do_signin(host: str, sign_hash: str, session: requests.Session, debug: bool)
         return {"status": "fail", "message": f"签到请求异常: {e}"}
 
 
-def parse_sign_reward(inner: str) -> str:
-    """从签到成功响应里提取奖励文案，返回「，获得 …」或空串。
-
-    站点原文形如「获得随机奖励 123车票 和 。」——第二项为空时会留下悬空的「和」，
-    因此取整段奖励文本后清掉末尾的空连接词。
-    """
-    m = re.search(r"获得随机奖励\s*([^<。]*?)\s*[。.]", inner)
-    if not m:
-        return ""
-    reward = re.sub(r"\s+", " ", m.group(1)).strip()
-    reward = re.sub(r"\s*和\s*$", "", reward).strip()
-    return f"，获得 {reward}" if reward else ""
-
-
 def fetch_sign_stats(host: str, session: requests.Session, debug: bool) -> str:
     """
-    签到后访问签到页，提取签到统计数据用于展示。
-    解析 <ul class="countqian cl"> 中的 #lxdays #lxlevel #lxreward #lxtdays。
-    返回格式化字符串，如 "连续 1 天 | Lv.1 | 积分 130 | 累计 2 天"，失败返回空字符串。
+    签到后访问签到页，提取签到统计数据用于展示（JSON 缺字段时兜底）。
+    新版页面用 data-sign-lasted / data-sign-days / data-sign-mdays / data-sign-level；
+    旧版页面用 #lxdays / #lxlevel / #lxreward / #lxtdays，保留兼容。
     """
     try:
         url = f"https://{host}{URL_SIGN_PAGE}"
@@ -921,26 +1025,38 @@ def fetch_sign_stats(host: str, session: requests.Session, debug: bool) -> str:
             },
             timeout=15,
         )
-        resp.raise_for_status()
+        if _redirected_to_other_host(resp, host):
+            raise HostLevelError(f"域名 {host} 跳转到 {resp.url}，疑似已失效")
         text = resp.text
 
         parts = []
-        # 连续签到天数
-        m = re.search(r'id="lxdays"\s+value="(\d+)"', text)
+        # 新版签到页
+        m = re.search(r"data-sign-lasted[^>]*>\s*(\d+)", text)
         if m:
             parts.append(f"连续 {m.group(1)} 天")
-        # 签到等级
-        m = re.search(r'id="lxlevel"\s+value="(\d+)"', text)
+        m = re.search(r"data-sign-level[^>]*>\s*([^<]+)", text)
         if m:
-            parts.append(f"Lv.{m.group(1)}")
-        # 积分奖励
-        m = re.search(r'id="lxreward"\s+value="(\d+)"', text)
-        if m:
-            parts.append(f"积分 {m.group(1)}")
-        # 累计总天数
-        m = re.search(r'id="lxtdays"\s+value="(\d+)"', text)
+            parts.append(m.group(1).strip())
+        m = re.search(r"data-sign-days[^>]*>\s*(\d+)", text)
         if m:
             parts.append(f"累计 {m.group(1)} 天")
+        m = re.search(r"data-sign-mdays[^>]*>\s*(\d+)", text)
+        if m:
+            parts.append(f"本月 {m.group(1)} 天")
+        # 旧版签到页回退
+        if not parts:
+            m = re.search(r'id="lxdays"\s+value="(\d+)"', text)
+            if m:
+                parts.append(f"连续 {m.group(1)} 天")
+            m = re.search(r'id="lxlevel"\s+value="(\d+)"', text)
+            if m:
+                parts.append(f"Lv.{m.group(1)}")
+            m = re.search(r'id="lxreward"\s+value="(\d+)"', text)
+            if m:
+                parts.append(f"积分 {m.group(1)}")
+            m = re.search(r'id="lxtdays"\s+value="(\d+)"', text)
+            if m:
+                parts.append(f"累计 {m.group(1)} 天")
 
         if parts:
             stats = "  │  ".join(parts)
@@ -1000,7 +1116,9 @@ def _is_transient_http_error(err: Exception) -> bool:
 
 def _is_host_level_error(err: Exception) -> bool:
     """主机级故障：换域名或稍后重试可能恢复，不能记成账号登录失败。"""
-    return _is_network_error(err) or _is_transient_http_error(err)
+    return (isinstance(err, HostLevelError)
+            or _is_network_error(err)
+            or _is_transient_http_error(err))
 
 
 def _result(success: bool, reason: str, message: str, label: str, host: str) -> dict:
@@ -1010,6 +1128,7 @@ def _result(success: bool, reason: str, message: str, label: str, host: str) -> 
     reason 供上层区分「可重试的登录失败」与「业务失败」，取值：
       ok              签到成功或今日已签
       login_failed    登录失败（连续 2 次即熔断，避免触发站点验证码）
+      login_locked    密码错误次数过多被临时锁定（立即中止，不再换域名）
       cookie_invalid  提供的 Cookie 已失效
       sign_param_failed  拿不到签到 formhash
       sign_failed     签到接口明确返回失败
@@ -1065,7 +1184,7 @@ def _new_session(proxy: str = "") -> requests.Session:
                 except Exception:
                     pass
                 continue
-            if resp.status_code in _TRANSIENT_HTTP_STATUS and attempt < MAX_TRANSIENT_RETRY:
+            if resp.status_code in _RETRY_HTTP_STATUS and attempt < MAX_TRANSIENT_RETRY:
                 if _is_cf_challenge(resp):
                     # JS 挑战页重试无意义，直接返回交给上层按主机级故障处理
                     if not state["challenge_warned"]:
@@ -1075,6 +1194,10 @@ def _new_session(proxy: str = "") -> requests.Session:
                         print(f"   ⚠️ 收到 Cloudflare 挑战页（cf-mitigated: challenge），"
                               f"TLS 指纹被判定为 bot，同会话重试无法通过；"
                               f"当前 HTTP 后端: {HTTP_BACKEND}（{hint}）")
+                    return resp
+                # Discuz 业务响应（登录 XML / System Error 页）重试不会恢复，
+                # 反而会把一次成功的登录变成多次重复请求
+                if _is_discuz_xml_response(resp) or _is_discuz_system_error(resp):
                     return resp
                 time.sleep(random.uniform(*TRANSIENT_RETRY_DELAY))
                 continue
@@ -1127,7 +1250,8 @@ def _try_signin_with_host(
             raise
 
         if not sign_hash:
-            return _result(False, "sign_param_failed", "❌ 获取签到参数失败", label, host)
+            print(f"   ❌ [{host}] Cookie 已失效，请重新获取")
+            return _result(False, "cookie_invalid", "❌ Cookie 已失效，请重新获取", label, host)
 
         try:
             result = do_signin(host, sign_hash, session, debug)
@@ -1136,6 +1260,10 @@ def _try_signin_with_host(
                 print(f"   ⚠️ [{host}] 签到请求站点异常: {e}")
                 return None
             raise
+
+        if result["status"] == "not_logged_in":
+            print(f"   ❌ [{host}] Cookie 已失效，请重新获取")
+            return _result(False, "cookie_invalid", "❌ Cookie 已失效，请重新获取", label, host)
 
         success = result["status"] in ("success", "already")
         emoji = "✅" if success else "❌"
@@ -1162,13 +1290,18 @@ def _try_signin_with_host(
                         sign_hash = fetch_sign_hash(host, session, debug)
                         if sign_hash:
                             result = do_signin(host, sign_hash, session, debug)
-                            success = result["status"] in ("success", "already")
-                            emoji = "✅" if success else "❌"
-                            print(f"   {emoji} {result['message']}")
-                            return _result(success, "ok" if success else "sign_failed",
-                                           f"{emoji} {result['message']}", label, host)
-                        # 签到页提示未登录 → 缓存确已失效
-                        cache_invalid = True
+                            if result["status"] == "not_logged_in":
+                                print("   ❌ [签到] 登录状态已失效，尝试重新登录...")
+                                cache_invalid = True
+                            else:
+                                success = result["status"] in ("success", "already")
+                                emoji = "✅" if success else "❌"
+                                print(f"   {emoji} {result['message']}")
+                                return _result(success, "ok" if success else "sign_failed",
+                                               f"{emoji} {result['message']}", label, host)
+                        else:
+                            # 签到页提示未登录 → 缓存确已失效
+                            cache_invalid = True
                     else:
                         cache_invalid = True
                 except LoginParamError as e:
@@ -1176,20 +1309,28 @@ def _try_signin_with_host(
                     print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
                     return None
                 except Exception as e:
+                    if isinstance(e, HostLevelError):
+                        print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
+                        return None
                     if _is_host_level_error(e):
                         print(f"   ⚠️ [{host}] 缓存 Cookie 检测站点异常，尝试重新登录...")
                     else:
                         print(f"   ⚠️ [{host}] 缓存 Cookie 检测异常，尝试重新登录...")
 
-                # 缓存确认失效才清（主机级故障时缓存未必失效，保留它）
+                # 缓存确认失效才清（主机级故障时缓存未必失效，保留它）；
+                # 同时弹出内存缓存，避免后续域名继续复用同一份失效 Cookie
                 if cache_invalid:
                     remove_cached_cookie(email)
+                    cookie_cache.pop(email, None)
                 # 缓存 Cookie 失效或网络错误 → 继续走登录流程
 
         # 执行登录
         print(f"   🔐 [{host}] 使用邮箱密码登录...")
         try:
             login_ok = login_with_retry(host, email, password, session, debug)
+        except LoginLockedError as e:
+            print(f"   🛑 [{host}] {e}")
+            return _result(False, "login_locked", f"❌ {e}", label, host)
         except LoginParamError as e:
             print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
             return None
@@ -1289,6 +1430,10 @@ def run_one_account(
             if result.get("success"):
                 # 运行时学习：记录可用域名，后续账号直接优先使用
                 run_state["preferred_host"] = host
+                return result
+
+            if result.get("reason") == "login_locked":
+                # 密码错误次数过多：所有镜像共用同一后端与出口 IP，换域名只会继续撞锁
                 return result
 
             if result.get("reason") == "login_failed":

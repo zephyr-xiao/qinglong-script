@@ -60,12 +60,30 @@ def quiet():
 # ---------- 实测样本（2026-10-10 真机抓取） ----------
 REAL_COOKIE = ("SgL6_2132_saltkey=AbCd1234; SgL6_2132_lastvisit=1759999999; "
                "SgL6_2132_auth=abcdef%09xyz; server_session_5db84476=deadbeef")
-SAMPLE_SIGN_ALREADY = ('<?xml version="1.0" encoding="utf-8"?>\r\n'
-                       '<root><![CDATA[今日已签]]></root>')
 SAMPLE_SIGN_PAGE_STATS = ('<input type="hidden" id="lxdays" value="49" />'
                           '<input type="hidden" id="lxlevel" value="6" />'
                           '<input type="hidden" id="lxreward" value="234" />'
                           '<input type="hidden" id="lxtdays" value="91" />')
+# 2026-12-22 新版签到页（真实页面片段）
+SAMPLE_SIGN_PAGE_NEW = ('<div class="xsj-sign-numbers">'
+                        '<b data-sign-lasted>28</b><small>连续签到</small>'
+                        '<b data-sign-days>162</b><small>累计签到</small>'
+                        '<b data-sign-mdays>21</b><small>本月签到</small>'
+                        '</div><span data-sign-level>称号 · 货车司机</span>')
+SAMPLE_SIGN_PAGE_NEW_FORM = (
+    '<a href="member.php?mod=logging&amp;action=logout&amp;formhash=ab12cd34">退出</a>'
+    '<form method="post" action="plugin.php?id=k_misign:sign&amp;operation=qiandao" data-sign-form>'
+    '<input type="hidden" name="formhash" value="ab12cd34">'
+    '<input type="hidden" name="sign_return" value="1"></form>')
+# 2026-12-22 新版签到接口 JSON（字段按 sign-ui.js 校验规则）
+SAMPLE_SIGN_JSON_OK = {
+    "code": "ok", "message": "签到成功", "signed": True,
+    "days": 163, "lasted": 29, "mdays": 22, "rank": 123, "reward": 196,
+    "progress": {"label": "称号 · 货车司机", "hint": "", "percent": 86, "max": 100},
+    "todayq": 9648, "highestq": 44754, "lastreward": 196,
+}
+SAMPLE_SIGN_JSON_ALREADY = dict(SAMPLE_SIGN_JSON_OK, code="already", message="今日已签")
+SAMPLE_SIGN_JSON_FAIL = dict(SAMPLE_SIGN_JSON_OK, code="error", signed=False, message="操作过于频繁")
 # 2026-10-10 真机抓取的登录成功响应片段（站点模板色值为 #2B8BD6，非历史值 #00FFCC）
 SAMPLE_LOGIN_WELCOME = ("$('succeedlocation').innerHTML = '欢迎您回来，"
                         '<font color="#2B8BD6">Lv.3新手司机</font> zephyr_xiao，'
@@ -81,9 +99,10 @@ class FakeHTTPError(Exception):
 
 
 class FakeResponse:
-    def __init__(self, text, status_code=200):
+    def __init__(self, text, status_code=200, url=None):
         self.text = text
         self.status_code = status_code
+        self.url = url
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -207,10 +226,10 @@ class TestHostCandidates(unittest.TestCase):
     def test_known_hosts_excludes_dead_domains(self):
         # 退役域名（301 到发布页 / TLS 握手失败）不能留在候选里，否则白耗一轮请求
         for dead in ("xsijishe.ink", "sjslt.cc", "sjs47.com",
-                     "sjs96.com", "sjs66.com", "dlsjs.com"):
+                     "sjs96.com", "sjs66.com", "dlsjs.com", "dlsjs.net"):
             self.assertNotIn(dead, msc.KNOWN_HOSTS)
             self.assertIn(dead, msc.DEAD_HOSTS)
-        for alive in ("xsijishe.net", "dlsjs.net", "sjs66.net", "xsijishe.com"):
+        for alive in ("xsijishe.net", "sjsdd.com", "sjsdd.net", "sjs66.net", "xsijishe.com"):
             self.assertIn(alive, msc.KNOWN_HOSTS)
 
     def test_get_hosts_manual_override(self):
@@ -296,11 +315,33 @@ class TestDoLogin(unittest.TestCase):
             ok = msc.do_login("dlsjs.net", "a@b.com", "pw", "ab12cd34", "abcde", session)
         self.assertTrue(ok)
 
+    def test_http_500_with_welcome_is_success(self):
+        """2026-12-22 实测：站点登录成功也返回 HTTP 500，必须按 CDATA 内容判成功。"""
+        session = FakeSession(FakeResponse(
+            f"<root><![CDATA[{SAMPLE_LOGIN_WELCOME}]]></root>", 500))
+        with quiet():
+            ok = msc.do_login("xsijishe.net", "a@b.com", "pw", "ab12cd34", "abcde", session)
+        self.assertTrue(ok)
+
     def test_cdata_without_welcome_is_real_failure(self):
         session = FakeSession("<root><![CDATA[登录失败，密码错误]]></root>")
         with quiet():
             ok = msc.do_login("dlsjs.net", "a@b.com", "pw", "ab12cd34", "abcde", session)
         self.assertFalse(ok)
+
+    def test_http_500_login_failed_is_business_failure(self):
+        session = FakeSession(FakeResponse(
+            "<root><![CDATA[登录失败，您还可以尝试 9 次]]></root>", 500))
+        with quiet():
+            ok = msc.do_login("xsijishe.net", "a@b.com", "pw", "ab12cd34", "abcde", session)
+        self.assertFalse(ok)
+
+    def test_locked_raises_login_locked(self):
+        """密码错误次数过多 → 立即抛 LoginLockedError，不再换域名撞锁。"""
+        session = FakeSession(FakeResponse(
+            "<root><![CDATA[密码错误次数过多，请 15 分钟后重新登录]]></root>", 500))
+        with quiet(), self.assertRaises(msc.LoginLockedError):
+            msc.do_login("xsijishe.net", "a@b.com", "pw", "ab12cd34", "abcde", session)
 
     def test_non_cdata_page_is_host_level(self):
         """站点 System Error / CF 挑战页不是凭据错误，必须抛 LoginParamError（不计熔断）。"""
@@ -313,17 +354,43 @@ class TestDoLogin(unittest.TestCase):
         with quiet(), self.assertRaises(FakeHTTPError):
             msc.do_login("dlsjs.net", "a@b.com", "pw", "ab12cd34", "abcde", session)
 
+    def test_redirect_to_other_host_raises_login_param_error(self):
+        session = FakeSession(FakeResponse(
+            "<html>发布页</html>", 200, url="https://47447.net/"))
+        with quiet(), self.assertRaises(msc.LoginParamError):
+            msc.do_login("dlsjs.net", "a@b.com", "pw", "ab12cd34", "abcde", session)
+
 
 class TestCheckCookieValid(unittest.TestCase):
+    LOGGED_IN_HTML = ('<html><a href="member.php?mod=logging&amp;action=logout&amp;formhash=ab12cd34">'
+                      '退出</a></html>')
+
     def test_logged_in(self):
-        session = FakeSession("<html>个人空间</html>")
+        session = FakeSession(self.LOGGED_IN_HTML)
         with quiet():
-            self.assertTrue(msc.check_cookie_valid("dlsjs.net", session))
+            self.assertTrue(msc.check_cookie_valid("xsijishe.net", session))
+
+    def test_logged_in_http_500_still_valid(self):
+        """2026-12-22 实测：登录态页面返回 HTTP 500，但内容含退出链接即有效。"""
+        session = FakeSession(FakeResponse(self.LOGGED_IN_HTML, 500))
+        with quiet():
+            self.assertTrue(msc.check_cookie_valid("xsijishe.net", session))
 
     def test_need_login(self):
         session = FakeSession("<html>请先登录</html>")
         with quiet():
-            self.assertFalse(msc.check_cookie_valid("dlsjs.net", session))
+            self.assertFalse(msc.check_cookie_valid("xsijishe.net", session))
+
+    def test_guest_page_marker(self):
+        session = FakeSession("<html><div>游客您好</div></html>")
+        with quiet():
+            self.assertFalse(msc.check_cookie_valid("xsijishe.net", session))
+
+    def test_redirect_to_release_page_raises_host_level(self):
+        session = FakeSession(FakeResponse(
+            "<html>发布页</html>", 200, url="https://47447.net/"))
+        with quiet(), self.assertRaises(msc.HostLevelError):
+            msc.check_cookie_valid("dlsjs.net", session)
 
     def test_transient_http_error_raises(self):
         """403/520 不能被当成「Cookie 失效」，否则会误删仍然有效的缓存。"""
@@ -332,19 +399,44 @@ class TestCheckCookieValid(unittest.TestCase):
             msc.check_cookie_valid("dlsjs.net", session)
 
 
-class TestParseSignReward(unittest.TestCase):
-    def test_real_sample_1105(self):
-        """2026-11-05 真机原文：第二项为空时会留下悬空的「和 」。"""
-        inner = ('<h3>签到成功</h3><p class="con">\n'
-                 '                获得随机奖励 123车票 和 。                </p>')
-        self.assertEqual(msc.parse_sign_reward(inner), "，获得 123车票")
+class TestFetchSignHash(unittest.TestCase):
+    def test_new_sign_form_extracts_formhash_even_http_500(self):
+        session = FakeSession(FakeResponse(SAMPLE_SIGN_PAGE_NEW_FORM, 500))
+        with quiet():
+            sign_hash = msc.fetch_sign_hash("xsijishe.net", session, False)
+        self.assertEqual(sign_hash, "ab12cd34")
 
-    def test_two_rewards(self):
-        inner = "获得随机奖励 3 车票和 2 威望。"
-        self.assertEqual(msc.parse_sign_reward(inner), "，获得 3 车票和 2 威望")
+    def test_already_signed_falls_back_to_generic_formhash(self):
+        """已签到页面没有表单，回退到搜索栏/退出链接里的会话 formhash。"""
+        html = ('<a href="member.php?mod=logging&amp;action=logout&amp;formhash=ab12cd34">退出</a>'
+                '<a href="search.php?formhash=ab12cd34">搜索</a>')
+        session = FakeSession(FakeResponse(html, 500))
+        with quiet():
+            sign_hash = msc.fetch_sign_hash("xsijishe.net", session, False)
+        self.assertEqual(sign_hash, "ab12cd34")
 
-    def test_no_reward(self):
-        self.assertEqual(msc.parse_sign_reward("<h3>签到成功</h3>"), "")
+    def test_guest_page_returns_none(self):
+        session = FakeSession("<html><div>游客您好</div></html>")
+        with quiet():
+            self.assertIsNone(msc.fetch_sign_hash("xsijishe.net", session, False))
+
+    def test_redirect_raises_host_level(self):
+        session = FakeSession(FakeResponse(
+            "<html>发布页</html>", 200, url="https://47447.net/"))
+        with quiet(), self.assertRaises(msc.HostLevelError):
+            msc.fetch_sign_hash("dlsjs.net", session, False)
+
+    def test_missing_hash_with_503_raises_http_error(self):
+        session = FakeSession(FakeResponse(
+            "<title>xsijishe.net - System Error</title>", 503))
+        with quiet(), self.assertRaises(FakeHTTPError):
+            msc.fetch_sign_hash("xsijishe.net", session, False)
+
+    def test_missing_hash_with_200_raises_login_param_error(self):
+        html = '<a href="member.php?mod=logging&amp;action=logout">退出</a>'
+        session = FakeSession(html)
+        with quiet(), self.assertRaises(msc.LoginParamError):
+            msc.fetch_sign_hash("xsijishe.net", session, False)
 
 
 class TestIsNetworkError(unittest.TestCase):
@@ -405,30 +497,52 @@ class TestTransientHttpError(unittest.TestCase):
 
 
 class TestDoSignin(unittest.TestCase):
-    def test_already_signed(self):
-        session = FakeSession(SAMPLE_SIGN_ALREADY, SAMPLE_SIGN_PAGE_STATS)
+    def _json(self, data, status=200):
+        return FakeResponse(json.dumps(data, ensure_ascii=False), status)
+
+    def test_success_json(self):
+        session = FakeSession(self._json(SAMPLE_SIGN_JSON_OK))
         with quiet():
-            result = msc.do_signin("sjs96.com", "deadbeef", session, False)
+            result = msc.do_signin("xsijishe.net", "ab12cd34", session, False)
+        self.assertEqual(result["status"], "success")
+        self.assertIn("签到成功", result["message"])
+        self.assertIn("连续 29 天", result["message"])
+        self.assertIn("累计 163 天", result["message"])
+        self.assertIn("operation=qiandao", session.calls[-1])
+
+    def test_already_json(self):
+        session = FakeSession(self._json(SAMPLE_SIGN_JSON_ALREADY))
+        with quiet():
+            result = msc.do_signin("xsijishe.net", "ab12cd34", session, False)
         self.assertEqual(result["status"], "already")
         self.assertIn("今日已签", result["message"])
-        # 已签分支会附带统计
-        self.assertIn("连续 49 天", result["message"])
+        self.assertIn("连续 29 天", result["message"])
 
-    def test_success_with_reward(self):
-        success_xml = ('<?xml version="1.0" encoding="utf-8"?><root><![CDATA['
-                       '签到成功，获得随机奖励 3 车票和 2 威望。]]></root>')
-        session = FakeSession(success_xml, SAMPLE_SIGN_PAGE_STATS)
+    def test_fail_json(self):
+        session = FakeSession(self._json(SAMPLE_SIGN_JSON_FAIL))
         with quiet():
-            result = msc.do_signin("sjs96.com", "deadbeef", session, False)
-        self.assertEqual(result["status"], "success")
-        self.assertIn("车票", result["message"])
-
-    def test_unknown_response_is_fail(self):
-        session = FakeSession('<root><![CDATA[抱歉，操作过于频繁]]></root>')
-        with quiet():
-            result = msc.do_signin("sjs96.com", "deadbeef", session, False)
+            result = msc.do_signin("xsijishe.net", "ab12cd34", session, False)
         self.assertEqual(result["status"], "fail")
-        self.assertIn("签到失败", result["message"])
+        self.assertIn("操作过于频繁", result["message"])
+
+    def test_http_500_json_still_parsed(self):
+        session = FakeSession(self._json(SAMPLE_SIGN_JSON_OK, 500))
+        with quiet():
+            result = msc.do_signin("xsijishe.net", "ab12cd34", session, False)
+        self.assertEqual(result["status"], "success")
+
+    def test_login_form_is_not_logged_in(self):
+        html = '<div class="nex_denglu_box">用户登录<form id="loginform_x"></form></div>'
+        session = FakeSession(html)
+        with quiet():
+            result = msc.do_signin("xsijishe.net", "ab12cd34", session, False)
+        self.assertEqual(result["status"], "not_logged_in")
+
+    def test_system_error_503_raises(self):
+        session = FakeSession(FakeResponse(
+            "<title>xsijishe.net - System Error</title>", 503))
+        with quiet(), self.assertRaises(FakeHTTPError):
+            msc.do_signin("xsijishe.net", "ab12cd34", session, False)
 
     def test_http_403_raises_instead_of_fail(self):
         """签到接口的 403/5xx 属主机级故障，上抛换域名，不记为签到失败。"""
@@ -438,7 +552,13 @@ class TestDoSignin(unittest.TestCase):
 
 
 class TestFetchSignStats(unittest.TestCase):
-    def test_parse_real_sample(self):
+    def test_parse_new_page_sample(self):
+        session = FakeSession(FakeResponse(SAMPLE_SIGN_PAGE_NEW, 500))
+        with quiet():
+            stats = msc.fetch_sign_stats("xsijishe.net", session, False)
+        self.assertEqual(stats, "连续 28 天  │  称号 · 货车司机  │  累计 162 天  │  本月 21 天")
+
+    def test_parse_old_sample_fallback(self):
         session = FakeSession(SAMPLE_SIGN_PAGE_STATS)
         with quiet():
             stats = msc.fetch_sign_stats("sjs96.com", session, False)
@@ -578,6 +698,18 @@ class TestRunOneAccount(unittest.TestCase):
         self.assertEqual(result["reason"], "login_aborted")
         self.assertEqual(calls, ["a.com", "b.com", "c.com", "d.com"])
 
+    def test_login_locked_stops_immediately(self):
+        """密码错误次数过多时立即中止，不再切域名继续撞锁。"""
+        calls = []
+
+        def fake(account, host, cache, debug, proxy):
+            calls.append(host)
+            return msc._result(False, "login_locked", "❌ 密码错误次数过多", "label", host)
+
+        result = self._run(["a.com", "b.com", "c.com"], fake, {"allow_fallback": False})
+        self.assertEqual(result["reason"], "login_locked")
+        self.assertEqual(calls, ["a.com"])
+
 
 class TestCookieCache(unittest.TestCase):
     def setUp(self):
@@ -705,6 +837,46 @@ class TestNewSession(unittest.TestCase):
             resp = s.get("https://example.com/")
         self.assertIs(resp, r520)
         self.assertEqual(m.call_count, msc.MAX_TRANSIENT_RETRY)
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_http_500_not_retried(self):
+        """站点登录成功/登录态页面也返回 500，会话层不能重试 500。"""
+        r500 = mock.MagicMock(status_code=500, headers={})
+        r500.text = "<html>正常页面</html>"
+        with mock.patch.object(msc._SESSION_CLS, "request", return_value=r500) as m, \
+                mock.patch.object(msc.time, "sleep") as sleep:
+            s = msc._new_session("")
+            resp = s.get("https://example.com/")
+        self.assertIs(resp, r500)
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_discuz_xml_503_not_retried(self):
+        """Discuz XML 业务响应（text/xml CDATA）不重试。"""
+        r503 = mock.MagicMock(status_code=503,
+                              headers={"content-type": "text/xml; charset=utf-8"})
+        r503.text = '<root><![CDATA[欢迎您回来]]></root>'
+        with mock.patch.object(msc._SESSION_CLS, "request", return_value=r503) as m, \
+                mock.patch.object(msc.time, "sleep") as sleep:
+            s = msc._new_session("")
+            resp = s.get("https://example.com/")
+        self.assertIs(resp, r503)
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_discuz_system_error_503_not_retried(self):
+        """Discuz System Error 页面（本站 HTTP 503）重试无意义，不重试。"""
+        r503 = mock.MagicMock(status_code=503, headers={})
+        r503.text = "<title>example.com - System Error</title>"
+        with mock.patch.object(msc._SESSION_CLS, "request", return_value=r503) as m, \
+                mock.patch.object(msc.time, "sleep") as sleep:
+            s = msc._new_session("")
+            resp = s.get("https://example.com/")
+        self.assertIs(resp, r503)
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()
 
 
 class TestSessionCookiesStr(unittest.TestCase):

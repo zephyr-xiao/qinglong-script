@@ -1,6 +1,6 @@
 # 司机社签到
 
-自动完成司机社（xsijishe.net / dlsjs.net / sjs66.net / xsijishe.com 等多镜像）每日签到。支持 Cookie 直填，也支持邮箱密码自动登录并缓存 Cookie；站点域名会不定期更换，脚本内置可用域名列表并在失败时自动切换。需要能访问站点（国内直连常被污染），建议配代理。
+自动完成司机社（xsijishe.net / sjsdd.com / sjsdd.net / sjs66.net / xsijishe.com 等多镜像）每日签到。支持 Cookie 直填，也支持邮箱密码自动登录并缓存 Cookie；站点域名会不定期更换，脚本内置可用域名列表并在失败时自动切换。需要能访问站点（国内直连常被污染），建议配代理。
 
 ## 青龙任务命令
 
@@ -15,7 +15,7 @@ task xsijishe_checkin/xsijishe_checkin.py
 | 变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
 | `SIJISHE_ACCOUNTS` | 是 | — | 账号列表，支持 Cookie / 邮箱密码 / 混合多账号（见下） |
-| `SIJISHE_HOST` | 否 | 空 | 手动锁定签到域名（优先于内置列表），如 `dlsjs.net`；设置后不做任何自动发现 |
+| `SIJISHE_HOST` | 否 | 空 | 手动锁定签到域名（优先于内置列表），如 `xsijishe.net`；设置后不做任何自动发现 |
 | `SIJISHE_NOTIFY` | 否 | `true` | 是否推送通知 |
 | `SIJISHE_NOTIFY_ONLY_FAIL` | 否 | `false` | 仅失败时推送 |
 | `SIJISHE_PROXY` | 否 | 空 | 代理地址，如 `http://172.17.0.1:7890`；留空时自动回退青龙全局代理 |
@@ -42,21 +42,26 @@ SIJISHE_ACCOUNTS=your@email.com&yourpassword
 
 ## 域名发现与容错
 
-发现优先级：`SIJISHE_HOST` > 内置 4 个可用域名 > Playwright 渲染发布页 `47447.net`（每次运行最多一次）。本次运行中第一个签到成功的域名会提升为后续账号的首选。
+发现优先级：`SIJISHE_HOST` > 内置 5 个可用域名 > Playwright 渲染发布页 `47447.net`（每次运行最多一次）。本次运行中第一个签到成功的域名会提升为后续账号的首选。
 
-站点的 403 是 cookie 门槛而非封禁：首个请求返回 403 并下发 cookie，同一会话再请求即 200。脚本对 403 / 429 / 5xx（含 Cloudflare 520~524）在同一域名内退避重试，最多 3 次，仍失败才切下一个域名。
+站点的 403 是 cookie 门槛而非封禁：首个请求返回 403 并下发 cookie，同一会话再请求即 200。脚本对 403 / 429 / 502~504（含 Cloudflare 520~524）在同一域名内退避重试，最多 3 次，仍失败才切下一个域名。HTTP 500 不在自动重试范围内：站点现在对登录成功响应和登录态页面也会返回 500，重试会把一次成功的登录变成多次重复请求（实测后续请求返回 503 System Error）；Discuz 的 XML CDATA 响应和 System Error 页面同样不重试。
 
 Cloudflare 的 403 有两种，必须区分：cookie 门槛（下发 cookie，同 session 再请求即 200，可重试恢复）与 Managed Challenge（响应头 `cf-mitigated: challenge`，约 5.7KB 的 "Just a moment..." JS 挑战页，需浏览器执行 JS，重试无效）。后者是 TLS/浏览器指纹被判定为 bot：容器里标准 requests（OpenSSL 3.0 指纹）会触发，`curl_cffi` 模拟 Chrome 指纹后即退化为 cookie 门槛。脚本遇到 challenge 不再空转重试，直接换域名并提示检查 curl_cffi。
 
-失败判定分两类：主机级故障（TLS EOF、连接失败、403/429/5xx、登录响应不是 Discuz 应答）换域名重试，不累加登录失败、不删 Cookie 缓存；真实登录失败（拿到 Discuz CDATA 应答但没有「欢迎您回来」）计入熔断，同一账号连续 2 次即中止，避免把账号推进验证码流程。
+登录态按页面内容判定，不依赖 HTTP 状态码：访客页含「请先登录 / 游客您好 / 登陆账号」判为未登录；已登录页面需包含退出链接 `action=logout`。失效域名跨主机重定向（如 `dlsjs.net` 301 到发布页）按主机级故障处理，不会误删仍有效的 Cookie 缓存。
 
-已失效域名不要加回候选：`sjs96.com` / `sjs66.com`（301 跳发布页）、`dlsjs.com`（TLS 握手 EOF）、`xsijishe.ink` / `sjslt.cc`（JS 跳转页）、`sjs47.com`（DNS 与 TLS 均失败）。
+失败判定分两类：主机级故障（TLS EOF、连接失败、403/429/5xx、跨主机跳转、登录响应不是 Discuz 应答）换域名重试，不累加登录失败、不删 Cookie 缓存；真实登录失败（拿到 Discuz CDATA 应答但没有「欢迎您回来」）计入熔断，同一账号连续 2 次即中止，避免把账号推进验证码流程。Discuz 返回「密码错误次数过多」时立即中止并提示等待 15 分钟，不再遍历备用域名（同一出口 IP 的失败次数是共享的，继续重试只会撞锁）。
+
+签到接口：站点 2026-12-22 起换用新版签到插件，签到页 `/k_misign-sign.html` 的 `<form data-sign-form>` 提交到 `plugin.php?id=k_misign:sign&operation=qiandao`（POST，请求体 `formhash=<hash>`），返回 JSON（`code`/`message`/`signed`/`lasted`/`days`/`mdays`/`rank`/`reward` 等）。旧的 GET `k_misign-sign.html?operation=qiandao&...&ajaxtarget=midaben_sign` 已失效，请求会返回登录框或 System Error。
+
+已失效域名不要加回候选：`sjs96.com` / `sjs66.com`（301 跳发布页）、`dlsjs.com`（TLS 握手 EOF）、`dlsjs.net`（2026-12-22 实测 301 跳发布页 47447.net）、`xsijishe.ink` / `sjslt.cc`（JS 跳转页）、`sjs47.com`（DNS 与 TLS 均失败）。
 
 ## 常见问题
 
 - **容器内 TLS EOF 或莫名 403** → 多为容器 DNS 被污染，确认 `SIJISHE_PROXY` 或青龙全局代理可用。
 - **全域名 403 且日志提示 Cloudflare 挑战页** → 确认已安装 `curl_cffi`（脚本会自动使用 Chrome TLS 指纹），并确认代理可用。
-- **签到成功文案对不上** → 成功判定按 `<h3>签到成功</h3>` + `获得随机奖励 N车票` 钉死，站点改文案时以日志里的接口响应原文对照。
+- **签到成功文案对不上** → 新版签到接口返回 JSON（`code=ok/already`、`signed=true`）；脚本会在日志里完整打印接口原文，以原文对照解析规则。
+- **日志里全是 HTTP 500 / 503** → 站点对登录成功响应和登录态页面也返回 500，脚本已按内容优先解析；若持续 503 且响应是 System Error 页面，多半是表单参数失效或站点临时故障，脚本会切换域名或重试。
 - **Cookie 缓存安全** → `xsijishe_cookie.json` 为明文，已写入时收紧到 0600（非 POSIX 环境跳过），仓库根 `.gitignore` 的 `*_cookie.json` 兜底，勿提交。
 - 通知复用青龙 `notify.py`，不用在脚本里单独配推送。
 
