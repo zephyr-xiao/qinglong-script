@@ -102,6 +102,33 @@ class TestEnvInt:
         assert m.env_int("WHOSTV_TEST_INT", 30, minimum=1) == 30
 
 
+class TestBrowserLaunchPrefs:
+    def test_默认启用软件WebGL和日本地区伪装(self, monkeypatch):
+        # 容器内默认 WebGL 不可用且时区是 Asia/Shanghai，Turnstile 会只给交互式复选框；
+        # 默认值必须带上软件 WebGL 开关和日本 locale/时区
+        monkeypatch.delenv("WHOSTV_LOCALE", raising=False)
+        monkeypatch.delenv("WHOSTV_TIMEZONE", raising=False)
+        prefs = m.browser_launch_prefs()
+        assert "--enable-unsafe-swiftshader" in prefs["args"]
+        assert "--ignore-gpu-blocklist" in prefs["args"]
+        assert prefs["locale"] == "ja-JP"
+        assert prefs["timezone_id"] == "Asia/Tokyo"
+
+    def test_环境变量覆盖locale和时区(self, monkeypatch):
+        monkeypatch.setenv("WHOSTV_LOCALE", "en-US")
+        monkeypatch.setenv("WHOSTV_TIMEZONE", "Asia/Singapore")
+        prefs = m.browser_launch_prefs()
+        assert prefs["locale"] == "en-US"
+        assert prefs["timezone_id"] == "Asia/Singapore"
+
+    def test_空环境变量回退默认(self, monkeypatch):
+        monkeypatch.setenv("WHOSTV_LOCALE", "  ")
+        monkeypatch.setenv("WHOSTV_TIMEZONE", "")
+        prefs = m.browser_launch_prefs()
+        assert prefs["locale"] == "ja-JP"
+        assert prefs["timezone_id"] == "Asia/Tokyo"
+
+
 class TestSplitEnvList:
     def test_按_and_切分(self):
         assert m.split_env_list("a&b&c") == ["a", "b", "c"]
@@ -190,7 +217,9 @@ class TestLooksLikeCfPage:
 
 
 class TestClassifyChallengeState:
-    @pytest.mark.parametrize("title", ["请稍候…", "Just a moment...", "正在验证您是否是真人"])
+    @pytest.mark.parametrize("title", [
+        "请稍候…", "Just a moment...", "正在验证您是否是真人", "しばらくお待ちください...",
+    ])
     def test_挑战标题判为_challenge(self, title):
         assert m.classify_challenge_state(title, "") == "challenge"
 

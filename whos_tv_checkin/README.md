@@ -23,6 +23,8 @@ xvfb-run -a task whos_tv_checkin/whos_tv_checkin.py
 | `WHOSTV_TIMEOUT` | 否 | `30` | 接口请求超时（秒，最小 `1`，更小值回退默认） |
 | `WHOSTV_BROWSER_WAIT` | 否 | `180` | 等待 chromium 就绪的最大秒数（同时是 Patchright 启动超时，最小 `10`） |
 | `WHOSTV_BROWSER_PORT` | 否 | `9222` | 浏览器调试端口；端口决定 profile 目录与运行锁，被占用就换一个 |
+| `WHOSTV_LOCALE` | 否 | `ja-JP` | 浏览器 locale（需与站点地区一致，降低 Turnstile 风控分） |
+| `WHOSTV_TIMEZONE` | 否 | `Asia/Tokyo` | 浏览器时区（需与出口/站点地区一致） |
 | `WHOSTV_CHALLENGE_ROUNDS` | 否 | `4` | Cloudflare 挑战总轮数（最小 `1`）；轮数越多低信誉出口 IP 抽中放行概率越高、最坏耗时越长 |
 | `WHOSTV_DEBUG` | 否 | `false` | 输出探测路径、状态码与响应片段（响应体中的令牌自动打码） |
 
@@ -79,6 +81,7 @@ Windows 下脚本会依次查找 PATH 与 `C:\Program Files\Google\Chrome\Applic
 - **`登录失败: 响应非 JSON (HTTP 403)`** → 这不是普通状态码，是 Cloudflare 挑战页。脚本按页面特征识别后会自动补过一轮挑战并重试该账号；仍失败说明出口 IP 已不被 CF 接受，需要换代理节点。
 - **`响应非 JSON (HTTP 0)` / `登录网络异常`** → 根本没拿到服务器响应：`__TIMEOUT__` 是代理链路太慢或不通，`__NETWORK__|Failed to fetch` 是拒连/DNS/代理瞬断；重试耗尽后检查容器到 `WHOSTV_PROXY` 的连通性。
 - **`Cloudflare 挑战在 N 轮内均未通过`** → 默认 180 秒 × 4 轮，约 30 分钟后直接失败退出、不进入账号处理；换低风险出口 IP 或调大 `WHOSTV_CHALLENGE_ROUNDS`。
+- **挑战变成「Verify you are human」交互式复选框、怎么等都不过** → 容器内 Chromium 默认 WebGL 不可用（`webgl: unavailable`）且 locale/时区与出口地区不符，Turnstile 会只给交互式验证。脚本已默认带 `--enable-unsafe-swiftshader --ignore-gpu-blocklist`（恢复软件 WebGL）和 `ja-JP` / `Asia/Tokyo`（可用 `WHOSTV_LOCALE` / `WHOSTV_TIMEZONE` 覆盖），自动放行恢复为概率性（实测约 1/4），靠多轮刷新抽签通过。
 - **`出口 IP 被 Cloudflare 硬拦截（Access denied / Error 1020）`** → 与「挑战未通过」不同，CF 直接拒绝该 IP，重试无用，只能换节点；脚本识别到这类页面会立即失败退出、不再空耗轮数。
 - **签到中途提示「被 Cloudflare 拦截（挑战已失效）」** → 多账号连续执行时 `cf_clearance` 可能中途过期，脚本自动补过一轮挑战并重试该账号；仍失败就换代理节点重跑。
 - **Cookie 失效** → Cookie 模式重新登录抓完整 Cookie；账密模式的 Cookie 由脚本获取，一般不会遇到，若出现多为账密错误或封禁。

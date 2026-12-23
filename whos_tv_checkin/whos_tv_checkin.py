@@ -36,6 +36,8 @@ cron: 15 8 * * *
   WHOSTV_BROWSER_PATH  可选，指定 chromium 可执行文件路径（默认自动探测）
   WHOSTV_BROWSER_WAIT  浏览器启动等待上限秒数，默认 180，最小 10
   WHOSTV_BROWSER_PORT  浏览器调试端口，默认 9222（同时决定运行锁与 profile 目录）
+  WHOSTV_LOCALE   浏览器 locale，默认 ja-JP（与站点地区一致，降低 Turnstile 风控分）
+  WHOSTV_TIMEZONE 浏览器时区，默认 Asia/Tokyo（同上，需与出口地区/站点地区一致）
   WHOSTV_CHALLENGE_ROUNDS  Cloudflare 挑战总轮数，默认 4，最小 1
                    （出口 IP 信誉波动时 CF 放行是概率性的，多轮抽签比单轮死等更有效；
                      总耗时上限随之变化，见 README「耗时预期」）
@@ -138,7 +140,7 @@ CF_CHALLENGE_ROUND_DELAY = 20
 #   - 硬拦截（Access denied / blocked）：换 IP 才有用，重试纯属浪费。
 # 注意不要用 "challenge-platform" 当判据——Cloudflare 在**正常页面**里也会
 # 注入该脚本，拿它判断会误伤真实页面。
-CF_CHALLENGE_TITLE_MARKERS = ("请稍候", "Just a moment", "正在验证")
+CF_CHALLENGE_TITLE_MARKERS = ("请稍候", "Just a moment", "正在验证", "しばらくお待ちください")
 CF_CHALLENGE_BODY_MARKERS = (
     "challenge-running",
     "challenge-stage",
@@ -147,6 +149,7 @@ CF_CHALLENGE_BODY_MARKERS = (
     "Verifying you are human",
     "正在验证您是否是真人",
     "正在检查您的浏览器",
+    "セキュリティ検証の実行",
 )
 CF_BLOCK_TITLE_MARKERS = (
     "Attention Required",
@@ -186,6 +189,15 @@ GOTO_RETRY_DELAY = 5
 # 通过 WHOSTV_BROWSER_WAIT 调大），端口同时用于孤儿实例的 CDP 复用检测。
 BROWSER_PORT_DEFAULT = 9222
 BROWSER_WAIT_DEFAULT = 180
+
+# 容器内无 GPU 时 Chromium 默认禁用软件 WebGL（实测 webgl: unavailable），
+# 而 Cloudflare Turnstile 会把无 WebGL 环境判为高风险、只给交互式复选框；
+# 这两个参数启用软件渲染（SwiftShader/llvmpipe），让挑战恢复自动放行可能。
+BROWSER_LAUNCH_ARGS = ("--enable-unsafe-swiftshader", "--ignore-gpu-blocklist")
+# 浏览器时区/locale 与出口地区不一致是 Turnstile 的风控信号（容器默认
+# Asia/Shanghai + en-US）；whos.tv 是日本站点，默认按日本时区/语言伪装。
+BROWSER_LOCALE_DEFAULT = "ja-JP"
+BROWSER_TIMEZONE_DEFAULT = "Asia/Tokyo"
 
 # C 层：常见路径白名单（按经验顺序，v2 真实接口优先）
 FALLBACK_PATHS = [
@@ -851,6 +863,18 @@ def _finalize_launched_context(pw, ctx) -> None:
         pass
 
 
+def browser_launch_prefs() -> dict:
+    """
+    浏览器伪装参数：软件 WebGL + 与站点地区一致的 locale/时区。
+    返回可直接合并进 launch_persistent_context 的 kwargs；环境变量为空时用默认值。
+    """
+    return {
+        "args": list(BROWSER_LAUNCH_ARGS),
+        "locale": (os.getenv("WHOSTV_LOCALE") or "").strip() or BROWSER_LOCALE_DEFAULT,
+        "timezone_id": (os.getenv("WHOSTV_TIMEZONE") or "").strip() or BROWSER_TIMEZONE_DEFAULT,
+    }
+
+
 def create_browser(proxy: str, debug: bool, port: int = BROWSER_PORT_DEFAULT,
                    wait: int = BROWSER_WAIT_DEFAULT) -> tuple:
     """
@@ -910,6 +934,7 @@ def create_browser(proxy: str, debug: bool, port: int = BROWSER_PORT_DEFAULT,
             "headless": False,
             "no_viewport": True,
             "timeout": wait * 1000,
+            **browser_launch_prefs(),
         }
         if proxy:
             launch_kwargs["proxy"] = {"server": proxy}
