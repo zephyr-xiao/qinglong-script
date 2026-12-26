@@ -22,7 +22,7 @@ import ddddocr
 from playwright.sync_api import TimeoutError as PWTimeout
 
 from config import CONFIG
-from account_parser import parse_accounts, Account
+from account_parser import parse_accounts, Account, mask_proxy
 from api_client import RainyunAPI
 from server_manager import ServerManager
 import browser as browser_layer
@@ -80,6 +80,7 @@ class AccountResult:
     error_msg: str = ""
     auth_expired: bool = False   # 签到页被踢回登录页：用于触发一次完整重登
     binding_required: bool = False  # 命中「未绑定手机号/微信」前置条件：跳过重试
+    server_rejected: bool = False   # 服务端明确拒绝发放（30107）：跳过重试
     
     def is_success(self) -> bool:
         """是否成功"""
@@ -188,6 +189,12 @@ SIGN_REWARD_DEFAULT = "500 积分"
 # 签到提交接口路径片段：命中即记录请求与响应，用于定位「点击了但没生效」的真因
 SIGN_API_HINT = "/user/reward/tasks"
 
+# 签到提交被服务端明确拒绝的业务码：30107「今天的签到奖励已经领取过了，请明天再来」。
+# 雨云同一出口 IP 每天只能领一次奖励，命中时任务列表仍显示可签到、积分也不变，
+# 只有提交接口返回 30107；重试不会成功，直接失败并如实报告原因。
+SIGN_API_REJECT_CODE = 30107
+SIGN_API_REJECT_MSG = "服务端拒绝发放：今天的签到奖励已经领取过了（账号今日已领或同出口 IP 已领）"
+
 # Cap 人机验证弹窗：点奖励按钮后由前端动态挂载（BModal），必须再点一次
 # widget 里的复选框才会跑 PoW + 行为采集，拿到 token 后才提交签到接口。
 # cap-widget 是 open shadow DOM 自定义元素，Playwright 的 CSS 选择器可穿透。
@@ -276,6 +283,29 @@ def read_api_log(page):
         return page.evaluate("() => window.__signApiLog || []") or []
     except Exception:
         return []
+
+
+def detect_sign_api_rejection(entries) -> bool:
+    """判断捕获的签到接口响应里是否命中服务端拒绝（30107 今日已领/同出口 IP 已领）。
+
+    雨云同一出口 IP 每天只能领一次：同网络下的另一个账号当天已领时，本账号
+    任务列表仍显示可签到、积分不变，但提交接口返回 30107。这种拒绝重试不会
+    成功，需要尽快结束并如实报告，避免误报成「人机验证超时或提交失败」。
+    """
+    for entry in entries or []:
+        body = str(entry.get("body", "") or "")
+        if not body:
+            continue
+        try:
+            payload = json.loads(body)
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and payload.get("code") == SIGN_API_REJECT_CODE:
+            return True
+        # 响应体被截断或不是 JSON 时退回文案匹配
+        if str(SIGN_API_REJECT_CODE) in body and "已经领取过" in body:
+            return True
+    return False
 
 
 def _is_element_disabled(locator) -> bool:
@@ -853,6 +883,9 @@ def wait_sign_result(ctx: RuntimeContext, result: AccountResult, timeout: float 
 
     判定依据按可靠性排序：模态框状态行出现「已领取」→ 卡片 badge 变「已完成」→
     积分比签到前增加。
+
+    服务端明确拒绝（30107：今日已领或同出口 IP 已领）重试不会成功，命中后
+    立即标记 result.server_rejected 并结束等待，由调用方直接收尾。
     """
     deadline = time.time() + timeout
 
@@ -894,6 +927,13 @@ def wait_sign_result(ctx: RuntimeContext, result: AccountResult, timeout: float 
             if current > result.points_before:
                 logger.info(f"📌 积分已增加（{result.points_before} → {current}）")
                 return True
+
+        # 提交接口明确拒绝发放（30107）：重试无意义，直接结束并如实报告。
+        # 放在成功信号之后判断，避免极端情况下成功的状态/积分信号被误判成失败。
+        if detect_sign_api_rejection(read_api_log(ctx.page)):
+            result.server_rejected = True
+            logger.warning(f"⚠️  {SIGN_API_REJECT_MSG}")
+            return False
 
         if time.time() >= deadline:
             logger.info(f"📌 最后读到的签到状态: {last_status or '未读取到'}")
@@ -1052,6 +1092,10 @@ def do_sign_in(ctx: RuntimeContext, result: AccountResult) -> bool:
 
             if result.binding_required:
                 return fail(SIGN_BINDING_FAIL_MSG)
+            if result.server_rejected:
+                # 服务端明确拒绝发放（30107）：刷新重试也不会成功，直接收尾
+                _log_sign_api_result(ctx)
+                return fail(SIGN_API_REJECT_MSG)
 
             _log_sign_api_result(ctx)
             _log_browser_console(ctx)
@@ -1150,7 +1194,16 @@ def sign_in_rainyun(account: Account, config: dict) -> AccountResult:
         logger.info("\n" + "=" * 80)
         logger.info(f"开始处理账号: {account.username}")
         logger.info("=" * 80)
-        
+
+        # 先校验账号代理配置，配置错误立即失败，不浪费随机延时
+        if account.proxy:
+            try:
+                browser_layer.build_playwright_proxy(account.proxy)
+            except ValueError as e:
+                result.error_msg = f"代理配置错误: {e}"
+                logger.error(f"❌ {result.error_msg}")
+                return result
+
         # 随机延时
         delay_min = random.randint(0, config["max_delay"])
         delay_sec = random.randint(0, 59)
@@ -1163,7 +1216,9 @@ def sign_in_rainyun(account: Account, config: dict) -> AccountResult:
         logger.info("✅ ddddocr 初始化成功")
 
         logger.info("🔧 启动 Playwright 浏览器（有头 + Xvfb）")
-        session = browser_layer.init_browser(config)
+        if account.proxy:
+            logger.info(f"🌐 该账号使用出口代理: {mask_proxy(account.proxy)}")
+        session = browser_layer.init_browser(config, proxy=account.proxy)
         logger.info(f"✅ 浏览器已启动（{session.binary}）")
 
         # 创建临时目录

@@ -3,21 +3,49 @@ import logging
 import os
 import sys
 from typing import List
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
 
+def mask_proxy(proxy_url: str) -> str:
+    """把代理地址里的账号密码替换成 ***，用于日志输出。"""
+    proxy_url = (proxy_url or "").strip()
+    if not proxy_url:
+        return ""
+    try:
+        parsed = urlsplit(proxy_url)
+        host = parsed.hostname or ""
+        if not parsed.scheme or not host:
+            return "***"
+        if ":" in host:  # IPv6 字面量需要方括号
+            host = f"[{host}]"
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        if parsed.username or parsed.password:
+            return f"{parsed.scheme}://***@{host}"
+        return f"{parsed.scheme}://{host}"
+    except Exception:
+        return "***"
+
+
 class Account:
     """账号数据类"""
-    
-    def __init__(self, username: str, password: str, auto_renew: bool = False, api_key: str = ""):
+
+    def __init__(self, username: str, password: str, auto_renew: bool = False,
+                 api_key: str = "", proxy: str = ""):
         self.username = username
         self.password = password
         self.auto_renew = auto_renew
         self.api_key = api_key
-    
+        # 该账号专用的浏览器出口代理（如 http://user:pass@host:port），空串表示直连
+        self.proxy = proxy
+
     def __repr__(self):
-        return f"Account(username={self.username}, auto_renew={self.auto_renew}, has_api_key={bool(self.api_key)})"
+        return (
+            f"Account(username={self.username}, auto_renew={self.auto_renew}, "
+            f"has_api_key={bool(self.api_key)}, has_proxy={bool(self.proxy)})"
+        )
 
 
 def parse_accounts() -> List[Account]:
@@ -28,7 +56,8 @@ def parse_accounts() -> List[Account]:
     1. [["账号1", "密码1", "true", "api_key1"], ["账号2", "密码2", "false", "api_key2"]]
     2. [["账号1", "密码1", "true"], ["账号2", "密码2"]]  # 不带API Key
     3. [["账号1", "密码1"], ["账号2", "密码2"]]  # 使用全局配置
-    
+    4. 第5个参数可选：该账号专用的浏览器出口代理，如 "http://user:pass@host:port"
+
     Returns:
         账号对象列表
     """
@@ -40,6 +69,7 @@ def parse_accounts() -> List[Account]:
         logger.error("说明:")
         logger.error("  - 第3个参数：是否启用自动续费（true/false）")
         logger.error("  - 第4个参数：API Key（可选，如果不续费可以不填）")
+        logger.error("  - 第5个参数：代理地址（可选，如 http://user:pass@host:port）")
         sys.exit(1)
     
     try:
@@ -74,18 +104,25 @@ def parse_accounts() -> List[Account]:
             api_key = ""
             if len(item) >= 4:
                 api_key = item[3].strip()
-            
-            accounts.append(Account(username, password, auto_renew, api_key))
-        
+
+            # 解析该账号专用代理（可选，默认空字符串=直连）
+            proxy = ""
+            if len(item) >= 5:
+                proxy = str(item[4] or "").strip()
+
+            accounts.append(Account(username, password, auto_renew, api_key, proxy))
+
         logger.info("=" * 80)
         logger.info(f"✅ 成功解析 {len(accounts)} 个账号")
         logger.info("-" * 80)
         for idx, acc in enumerate(accounts, 1):
             renew_status = "✅ 开启" if acc.auto_renew else "⏭️  关闭"
             api_status = "✅ 已配置" if acc.api_key else "⚪ 未配置"
+            proxy_status = f"✅ 已配置（{mask_proxy(acc.proxy)}）" if acc.proxy else "⚪ 直连"
             logger.info(f"账号 {idx}: {acc.username}")
             logger.info(f"  自动续费: {renew_status}")
             logger.info(f"  API Key: {api_status}")
+            logger.info(f"  代理: {proxy_status}")
             if idx < len(accounts):
                 logger.info("-" * 40)
         logger.info("=" * 80)

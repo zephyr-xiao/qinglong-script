@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import time
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -173,13 +174,58 @@ class BrowserSession:
                 pass
 
 
-def init_browser(config: dict) -> BrowserSession:
+def build_playwright_proxy(proxy_url: str):
+    """把账号代理 URL 解析成 Playwright proxy 配置；空串返回 None。
+
+    支持 http/https 代理（可带账号密码）。Chromium 不支持带账号密码的 SOCKS5
+    （Playwright 会直接报 Browser does not support socks5 proxy authentication），
+    因此 socks5 仅允许无认证；需要认证时请改用 HTTP 代理。
+    """
+    proxy_url = (proxy_url or "").strip()
+    if not proxy_url:
+        return None
+    parsed = urlsplit(proxy_url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https", "socks5"):
+        raise ValueError(
+            f"不支持的代理协议: {scheme or '空'}（仅支持 http/https/socks5）"
+        )
+    try:
+        port = parsed.port
+    except ValueError:
+        # 端口段解析失败时不要把原始 URL 片段带进异常（可能含未编码的密码）
+        port = None
+    if not parsed.hostname or not port:
+        raise ValueError(
+            "代理地址格式应为 协议://[账号:密码@]主机:端口（账号密码中的特殊字符需 URL 编码）"
+        )
+    host = parsed.hostname
+    if ":" in host:  # IPv6 字面量需要方括号
+        host = f"[{host}]"
+    server = f"{scheme}://{host}:{port}"
+    username = unquote(parsed.username) if parsed.username else ""
+    password = unquote(parsed.password) if parsed.password else ""
+    if scheme == "socks5" and (username or password):
+        raise ValueError("Chromium 不支持带账号密码的 SOCKS5 代理，请改用 HTTP 代理")
+    settings = {"server": server}
+    if username or password:
+        settings["username"] = username
+        settings["password"] = password
+    return settings
+
+
+def init_browser(config: dict, proxy: str = "") -> BrowserSession:
     """启动有头 Chromium 并完成反检测注入。
 
     有头（headless=False）是刻意选择：Cap 会检测 headless 特征，无头浏览器
     即使 PoW 算对也会被 instrumentation 判为自动化。use_xvfb=False 仅供调试
     （无显示器时用 headless 能跑通页面流程，但过不了 Cap）。
+
+    proxy 为该账号专用的出口代理 URL（空串=直连）。雨云同一出口 IP 每天只能
+    领一次签到奖励，多账号场景需要给部分账号配置不同出口，否则后签的账号会
+    被服务端以 30107「今天的签到奖励已经领取过了」拒绝。
     """
+    proxy_settings = build_playwright_proxy(proxy)
     binary = config.get("chrome_binary_path") or _detect_chrome_binary()
     if not binary:
         raise RuntimeError(
@@ -201,6 +247,11 @@ def init_browser(config: dict) -> BrowserSession:
         if major else None
     )
 
+    launch_kwargs = {}
+    if proxy_settings:
+        # 通过 launch(proxy=...) 传入，Playwright 会自带代理认证处理并覆盖环境变量代理
+        launch_kwargs["proxy"] = proxy_settings
+
     playwright = sync_playwright().start()
     try:
         browser = playwright.chromium.launch(
@@ -221,6 +272,7 @@ def init_browser(config: dict) -> BrowserSession:
                 "--disable-software-rasterizer",
                 "--disable-features=Translate,BackForwardCache,AcceptCHFrame",
             ],
+            **launch_kwargs,
         )
         # 不要设置 locale：Playwright 的 locale 覆盖只作用于主框架，Worker 仍报
         # 系统默认语言，Cap 的 worker_mismatch（阻塞级）会因此判 automated_browser。

@@ -15,7 +15,7 @@
 | [gpt.qt.cool 签到](gptqtcool_checkin/README.md) | Playwright + OpenCV 滑块，登录态缓存复用 | `task gptqtcool_checkin/gptqtcool_checkin.py` |
 | [司机社签到](xsijishe_checkin/README.md) | Discuz 多镜像签到，域名自动切换学习 | `task xsijishe_checkin/xsijishe_checkin.py` |
 | [采蘑菇论坛回帖签到](caimogu_checkin/README.md) | 自动回帖刷活跃度，AI/模板评论生成 | `task caimogu_checkin/caimogu_checkin.py` |
-| [雨云自动签到](Rainyun/README.md) | 服务器签到 + 自动续费 | `task Rainyun/main.py` |
+| [雨云自动签到](Rainyun/README.md) | 服务器签到 + 自动续费 + 分账号代理 | `task Rainyun/main.py` |
 | [天翼云盘签到](Cloud189Checkin/README.md) | cloud189-sdk 登录签到 + 容量统计 | `task Cloud189Checkin/src/app.js` |
 | [PT 签到（Node.js）](pt-checkin/README.md) | 四站 PT 签到，Cookie 失效自动登录 | `task pt-checkin/pt_checkin.js` |
 | [TG签到（tg-signer）](tg-signer-ql/README.md) | Telegram 群/机器人自动签到 | `task tg-signer-ql/tg_signer_ql.py` |

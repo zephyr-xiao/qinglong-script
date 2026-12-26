@@ -642,6 +642,158 @@ def test_wait_sign_result_cap_rejected():
     assert main._cap_redeem_rejected(type("Ctx", (), {"net_logs": []})()) is False
 
 
+def test_build_playwright_proxy():
+    """账号代理 URL → Playwright proxy 配置：HTTP 带认证可用，SOCKS5 带认证明确报错。"""
+    import browser as browser_layer
+
+    assert browser_layer.build_playwright_proxy("") is None
+    assert browser_layer.build_playwright_proxy("   ") is None
+
+    cfg = browser_layer.build_playwright_proxy("http://user1:p%40ss@proxy.example.com:8080")
+    assert cfg == {
+        "server": "http://proxy.example.com:8080",
+        "username": "user1",
+        "password": "p@ss",
+    }
+
+    # 无认证代理只传 server
+    assert browser_layer.build_playwright_proxy("http://proxy.example.com:8080") == {
+        "server": "http://proxy.example.com:8080"
+    }
+
+    # https 代理同样可用
+    assert browser_layer.build_playwright_proxy("https://user1:pass1@proxy.example.com:8443") == {
+        "server": "https://proxy.example.com:8443",
+        "username": "user1",
+        "password": "pass1",
+    }
+
+    # Chromium 不支持带账号密码的 SOCKS5，必须给出明确报错
+    try:
+        browser_layer.build_playwright_proxy("socks5://user1:pass1@proxy.example.com:1080")
+        raise AssertionError("socks5 带认证应报错")
+    except ValueError as e:
+        assert "SOCKS5" in str(e)
+
+    # socks5 无认证允许
+    assert browser_layer.build_playwright_proxy("socks5://proxy.example.com:1080") == {
+        "server": "socks5://proxy.example.com:1080"
+    }
+
+    # 缺少协议、协议不支持或缺少端口都要报错
+    for bad in ("proxy.example.com:8080", "ftp://proxy.example.com:21", "http://proxy.example.com"):
+        try:
+            browser_layer.build_playwright_proxy(bad)
+            raise AssertionError(f"非法代理应报错: {bad}")
+        except ValueError:
+            pass
+
+    # 端口非法时不能把原始 URL 片段（可能含未编码的密码）带进异常信息
+    for bad in ("http://proxy.example.com:notaport", "http://user:abc#def@proxy.example.com:8080"):
+        try:
+            browser_layer.build_playwright_proxy(bad)
+            raise AssertionError(f"非法端口应报错: {bad}")
+        except ValueError as e:
+            assert "abc" not in str(e) and "notaport" not in str(e), str(e)
+
+
+def test_parse_account_proxy():
+    """RAINYUN_ACCOUNT 第 5 个字段解析为账号代理，旧格式保持直连，日志脱敏。"""
+    import account_parser
+
+    original = os.environ.get("RAINYUN_ACCOUNT")
+    try:
+        os.environ["RAINYUN_ACCOUNT"] = json.dumps([
+            ["user1@example.com", "pwd1", "false", ""],
+            ["user2@example.com", "pwd2", "false", "", "http://u:p@proxy.example.com:31682"],
+        ])
+        accounts = account_parser.parse_accounts()
+        assert len(accounts) == 2
+        assert accounts[0].proxy == ""
+        assert accounts[1].proxy == "http://u:p@proxy.example.com:31682"
+
+        masked = account_parser.mask_proxy("http://u:secretpwd@proxy.example.com:31682")
+        assert "secretpwd" not in masked
+        assert masked == "http://***@proxy.example.com:31682"
+        assert account_parser.mask_proxy("") == ""
+        # 无认证 / IPv6 / 非法地址的脱敏分支
+        assert account_parser.mask_proxy("http://proxy.example.com:8080") == "http://proxy.example.com:8080"
+        assert account_parser.mask_proxy("http://u:p@[2001:db8::1]:8080") == "http://***@[2001:db8::1]:8080"
+        assert account_parser.mask_proxy("host:8080") == "***"
+    finally:
+        if original is None:
+            os.environ.pop("RAINYUN_ACCOUNT", None)
+        else:
+            os.environ["RAINYUN_ACCOUNT"] = original
+
+
+def test_detect_sign_api_rejection():
+    """提交接口 30107 必须识别为服务端拒绝；其他错误/成功响应不能误判。"""
+    main = _load_main_module()
+
+    assert main.detect_sign_api_rejection([
+        {"via": "xhr", "url": "https://api.v2.rainyun.com/user/reward/tasks", "status": 400,
+         "body": '{"code":30107,"message":"今天的签到奖励已经领取过了，请明天再来"}'},
+    ]) is True
+    # 响应体被截断时的兜底匹配
+    assert main.detect_sign_api_rejection([
+        {"status": 400, "body": '{"code":30107,"message":"今天的签到奖励已经领取过...'},
+    ]) is True
+    # 其他错误码（CSRF 403 / 成功 200 / 空记录）不算 30107
+    assert main.detect_sign_api_rejection([
+        {"status": 403, "body": '{"code":10012,"message":"CSRFToken 验证失败"}'},
+        {"status": 200, "body": '{"code":200,"data":[]}'},
+        {"status": 400, "body": ""},
+    ]) is False
+    assert main.detect_sign_api_rejection([]) is False
+    assert main.detect_sign_api_rejection(None) is False
+
+
+def test_wait_sign_result_server_rejected():
+    """提交接口返回 30107 时必须立即标记 server_rejected 并结束等待，不空转到超时。"""
+    main = _load_main_module()
+
+    class FakeEvalPage(FakePage):
+        """支持 evaluate 返回签到接口记录，其余 DOM 读取全部失败。"""
+
+        def __init__(self, entries):
+            super().__init__(raises=True)
+            self._entries = entries
+
+        def evaluate(self, script):
+            return self._entries
+
+    page = FakeEvalPage([
+        {"via": "xhr", "url": "https://api.v2.rainyun.com/user/reward/tasks", "status": 400,
+         "body": '{"code":30107,"message":"今天的签到奖励已经领取过了，请明天再来"}'},
+    ])
+    ctx = type("Ctx", (), {
+        "page": page,
+        "config": {"points_to_cny_rate": 2000},
+        "net_logs": [],
+    })()
+    result = main.AccountResult(username="demo@example.com", points_before=114700)
+
+    started = time.time()
+    ok = main.wait_sign_result(ctx, result, timeout=30, quiet_seconds=0)
+    elapsed = time.time() - started
+    assert ok is False
+    assert result.server_rejected is True
+    assert elapsed < 5, elapsed
+
+
+def test_sign_in_rainyun_invalid_proxy_fails_fast():
+    """代理配置非法时必须在随机延时/启动浏览器前直接失败并给出明确原因。"""
+    main = _load_main_module()
+    from account_parser import Account
+
+    account = Account("demo@example.com", "pwd", False, "", "socks5://u:p@proxy.example.com:1080")
+    result = main.sign_in_rainyun(account, {})
+    assert result.login_success is False
+    assert result.sign_in_success is False
+    assert "代理配置错误" in result.error_msg
+
+
 class FakeMouse:
     """记录鼠标事件序列，供轨迹测试断言。"""
 
@@ -1117,6 +1269,16 @@ def main():
         print("wait sign result binding required: ok")
         test_wait_sign_result_cap_rejected()
         print("wait sign result cap rejected: ok")
+        test_build_playwright_proxy()
+        print("build playwright proxy: ok")
+        test_parse_account_proxy()
+        print("parse account proxy: ok")
+        test_detect_sign_api_rejection()
+        print("detect sign api rejection: ok")
+        test_wait_sign_result_server_rejected()
+        print("wait sign result server rejected: ok")
+        test_sign_in_rainyun_invalid_proxy_fails_fast()
+        print("sign in rainyun invalid proxy fails fast: ok")
         test_human_like_click_trajectory()
         print("human like click trajectory: ok")
         test_generate_summary_report()
