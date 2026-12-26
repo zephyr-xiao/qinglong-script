@@ -6,6 +6,7 @@ cron: 40 8 * * *
 嘉立创(立创商城 m.jlc.com)每日签到脚本,移植自 GitHub Foticing/LC-AutoSign。
 原项目地址: https://github.com/Foticing/LC-AutoSign
 签到领金豆,第七天自动领取 8 金豆券,查询金豆余额。
+签到后额外查询金豆到期信息:平时在推送里显示余额到期日,有即将过期金豆时每天提醒兑换。
 
 认证方式:AccessToken(嘉立创 App 抓包获取),多账号换行分隔。
 抓 Token 教程见同目录 README.md(必须用 Chrome 设备模拟,Edge 不行)。
@@ -14,7 +15,8 @@ cron: 40 8 * * *
   JLC_TOKEN                 必填,AccessToken,多账号用换行分隔
   JLC_PROXY                 可选,HTTP 代理,如 http://172.17.0.1:7890
   JLC_NOTIFY                true/false 默认 true,是否调用青龙 notify.py 推送
-  JLC_NOTIFY_ONLY_FAIL      true/false 默认 false,全部成功时静默
+  JLC_NOTIFY_ONLY_FAIL      true/false 默认 false,全部成功时静默(有金豆到期提醒时仍推送)
+  JLC_EXPIRE_WARN           true/false 默认 true,是否查询金豆到期信息并展示/提醒
   JLC_TIMEOUT               请求超时秒数,默认 30
   JLC_DEBUG                 true/false 默认 false,输出接口响应细节用于排错
 
@@ -51,10 +53,12 @@ except ImportError:
 
 # ============================ 常量 ============================
 
-# 三个接口均只靠 X-JLC-AccessToken 请求头鉴权
+# 以下接口均只靠 X-JLC-AccessToken 请求头鉴权
 ASSETS_URL = "https://m.jlc.com/api/appPlatform/center/assets/selectPersonalAssetsInfo"
 SIGN_URL = "https://m.jlc.com/api/activity/sign/signIn?source=3"
 SEVENTH_DAY_URL = "https://m.jlc.com/api/activity/sign/receiveVoucher"
+# 金豆到期信息(与 H5 金豆首页同源):返回余额、本月底即将过期数量、当年年底日期
+INTEGRAL_URL = "https://m.jlc.com/api/activity/front/getCustomerIntegral"
 
 # 上游验证过的移动 App WebView UA,接口侧按此识别客户端
 DEFAULT_UA = (
@@ -75,6 +79,7 @@ RETRY_BASE_DELAY = 5
 
 DEBUG = False
 HTTP_TIMEOUT = 30
+EXPIRE_WARN = True
 
 
 # ============================ notify.py 兼容 ============================
@@ -240,10 +245,108 @@ def parse_assets(body: dict) -> dict:
     }
 
 
+def _fmt_num(value) -> str:
+    """金豆数量展示:去掉多余小数位(324.0 -> 324)。"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if num.is_integer():
+        return str(int(num))
+    return f"{num:g}"
+
+
+def parse_integral_info(body: dict) -> dict:
+    """
+    解析金豆到期信息响应。返回 {ok, beans, deadline_expire_num, expire_time}。
+    ok=False 表示接口异常或缺少余额字段,调用方跳过到期展示即可。
+    注意:expire_time 恒为「当年年底」,不是余额实际到期日,仅用于快过期提醒的到期日。
+    """
+    invalid = {"ok": False, "beans": None, "deadline_expire_num": 0.0, "expire_time": None}
+    if not isinstance(body, dict) or not body.get("success"):
+        return invalid
+    data = body.get("data")
+    if not isinstance(data, dict):
+        return invalid
+
+    def to_float(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    beans = to_float(data.get("integralVoucher"))
+    if beans is None:
+        return invalid
+    deadline = to_float(data.get("deadlineExpireNum")) or 0.0
+    expire_time = data.get("expireTime")
+    return {
+        "ok": True,
+        "beans": beans,
+        "deadline_expire_num": max(0.0, deadline),
+        "expire_time": str(expire_time) if expire_time else None,
+    }
+
+
+def build_expire_summary(info: dict, fallback_beans, today=None) -> dict:
+    """
+    生成签到通知里的金豆到期文案。
+    规则:金豆在获得年份的次年年底(12-31)过期,消耗时先扣旧金豆。
+    deadline_expire_num>0 表示本月底即将过期数量;平时接口不给批次信息,
+    只给最晚可能到期日(当年获得的余额明年年底到期,往年结转的会更早)。
+    """
+    if today is None:
+        today = datetime.now().date()
+    next_year_date = f"{today.year + 1}-12-31"
+    empty = {
+        "is_warn": False,
+        "warn_num": 0.0,
+        "warn_date": None,
+        "remain_num": 0.0,
+        "next_year_date": next_year_date,
+        "text": "",
+    }
+    if not isinstance(info, dict) or not info.get("ok"):
+        return empty
+    balance = info.get("beans")
+    if balance is None:
+        balance = fallback_beans
+    try:
+        balance_num = float(balance)
+    except (TypeError, ValueError):
+        return empty
+    if balance_num <= 0:
+        return empty
+
+    warn_num = float(info.get("deadline_expire_num") or 0)
+    if warn_num <= 0:
+        # 平时无法确定余额里是否含往年结转金豆,只给最晚到期日避免误报
+        return {**empty, "text": f"最晚 {next_year_date} 到期"}
+
+    warn_num = min(warn_num, balance_num)
+    warn_date = info.get("expire_time") or f"{today.year}-12-31"
+    remain_num = max(balance_num - warn_num, 0.0)
+    if remain_num > 0:
+        text = (
+            f"{_fmt_num(warn_num)} 金豆将于 {warn_date} 过期,"
+            f"其余 {_fmt_num(remain_num)} 金豆最晚 {next_year_date} 到期"
+        )
+    else:
+        text = f"{_fmt_num(warn_num)} 金豆将于 {warn_date} 过期"
+    return {
+        "is_warn": True,
+        "warn_num": warn_num,
+        "warn_date": warn_date,
+        "remain_num": remain_num,
+        "next_year_date": next_year_date,
+        "text": text,
+    }
+
+
 # ============================ 单账号流程 ============================
 
-def run_one_account(access_token: str, index: int) -> dict:
-    """完整跑一个账号:token 探测 → 签到 → (第七天领券) → 余额。"""
+def run_one_account(access_token: str, index: int, today=None) -> dict:
+    """完整跑一个账号:token 探测 → 签到 → (第七天领券) → 余额 → 到期信息。"""
     result = {
         "label": f"账号{index + 1}",
         "success": False,
@@ -251,6 +354,10 @@ def run_one_account(access_token: str, index: int) -> dict:
         "message": "",
         "gain": None,
         "beans": None,
+        "expire_text": "",
+        "expire_warn_num": 0.0,
+        "expire_warn_date": None,
+        "expire_remain_num": 0.0,
     }
 
     session = build_session(access_token)
@@ -303,21 +410,104 @@ def run_one_account(access_token: str, index: int) -> dict:
         if final_assets["valid"]:
             result["beans"] = final_assets["beans"]
 
+    # 5. 查询金豆到期信息(失败只告警,不影响签到结果)
+    if EXPIRE_WARN:
+        integral_resp = http_get(session, INTEGRAL_URL)
+        if integral_resp["ok"]:
+            integral_info = parse_integral_info(integral_resp["data"])
+            if integral_info["ok"]:
+                if integral_info["beans"] is not None:
+                    result["beans"] = integral_info["beans"]
+                summary = build_expire_summary(integral_info, result["beans"], today)
+                result["expire_text"] = summary["text"]
+                if summary["is_warn"]:
+                    result["expire_warn_num"] = summary["warn_num"]
+                    result["expire_warn_date"] = summary["warn_date"]
+                    result["expire_remain_num"] = summary["remain_num"]
+                    print(f"   ⏳ 金豆到期提醒: {summary['text']}")
+            else:
+                print("   ⚠️ 金豆到期信息解析失败,跳过到期展示")
+        else:
+            print(f"   ⚠️ 金豆到期信息查询失败,跳过到期展示: {integral_resp['error']}")
+
     result["success"] = True
     result["gain"] = sign["gain"]
     result["message"] = sign["message"]
     if result["beans"] is not None:
         result["message"] += f",余额 {result['beans']} 金豆"
+    if result["expire_text"]:
+        result["message"] += f"（{result['expire_text']}）"
     print(f"   ✅ {result['message']}")
     return result
 
 
 # ============================ 主流程 ============================
 
+def build_report(results: list, now=None) -> tuple:
+    """汇总各账号结果,返回 (标题, 正文 Markdown)。"""
+    if now is None:
+        now = datetime.now()
+    total = len(results)
+    success_cnt = sum(1 for r in results if r["success"])
+    fail_cnt = total - success_cnt
+    invalid_cnt = sum(1 for r in results if r["token_invalid"])
+
+    if success_cnt == total:
+        report_title = f"✅ 嘉立创全部成功({success_cnt}/{total})"
+    elif invalid_cnt > 0 and invalid_cnt == total:
+        report_title = f"❌ 嘉立创 Token 全部失效({invalid_cnt}/{total})"
+    elif success_cnt == 0:
+        report_title = f"❌ 嘉立创全部失败(0/{total})"
+    else:
+        report_title = f"⚠️ 嘉立创部分成功({success_cnt}/{total})"
+
+    lines = [f"# {report_title}", ""]
+    lines.append(f"⏰ 执行时间: {now:%Y-%m-%d %H:%M:%S}")
+    lines.append(f"📊 账号 {total} 个,✅ {success_cnt},❌ {fail_cnt}")
+    lines.append("")
+
+    warn_rows = [r for r in results if r.get("expire_warn_num")]
+    if warn_rows:
+        lines.append("## ⏳ 金豆到期提醒")
+        for r in warn_rows:
+            tip = (
+                f"- **[{r['label']}]** {_fmt_num(r['expire_warn_num'])} 金豆将于 "
+                f"{r.get('expire_warn_date') or '年底'} 过期"
+            )
+            if r.get("beans") is not None:
+                tip += f"（当前余额 {_fmt_num(r['beans'])} 金豆）"
+            tip += ",请尽快到金豆商城兑换: https://activity.jlc.com"
+            lines.append(tip)
+        lines.append("")
+
+    ok_lines = [f"- **[{r['label']}]** {r['message']}"
+                for r in results if r["success"]]
+    fail_lines = [f"- **[{r['label']}]** {r['message']}"
+                  for r in results if not r["success"]]
+    if ok_lines:
+        lines.append("## 成功")
+        lines.extend(ok_lines)
+        lines.append("")
+    if fail_lines:
+        lines.append("## 失败")
+        lines.extend(fail_lines)
+        lines.append("")
+    return report_title, "\n".join(lines).strip()
+
+
+def should_send_notify(notify_enabled: bool, notify_only_fail: bool,
+                       fail_cnt: int, has_expire_warn: bool) -> bool:
+    """是否推送:仅失败静默模式下,有金豆到期提醒仍强制推送。"""
+    if not notify_enabled:
+        return False
+    return not (notify_only_fail and fail_cnt == 0 and not has_expire_warn)
+
+
 def main():
-    global DEBUG, HTTP_TIMEOUT
+    global DEBUG, HTTP_TIMEOUT, EXPIRE_WARN
     DEBUG = env_bool("JLC_DEBUG", False)
     HTTP_TIMEOUT = env_int("JLC_TIMEOUT", 30)
+    EXPIRE_WARN = env_bool("JLC_EXPIRE_WARN", True)
 
     notify_enabled = env_bool("JLC_NOTIFY", True)
     notify_only_fail = env_bool("JLC_NOTIFY_ONLY_FAIL", False)
@@ -338,55 +528,30 @@ def main():
         except Exception:
             r = {"label": f"账号{i + 1}", "success": False, "token_invalid": False,
                  "message": traceback.format_exc().splitlines()[-1][:80],
-                 "gain": None, "beans": None}
+                 "gain": None, "beans": None,
+                 "expire_text": "", "expire_warn_num": 0.0,
+                 "expire_warn_date": None, "expire_remain_num": 0.0}
             print(f"   ❌ {r['message']}")
         results.append(r)
         # 多账号风控间隔
         if i < len(token_list) - 1:
             rand_sleep(3, 6)
 
-    # 汇总报告(标题三档 + 正文按成败分组)
+    # 汇总报告(标题三档 + 正文按成败分组 + 到期提醒)
     total = len(results)
     success_cnt = sum(1 for r in results if r["success"])
     fail_cnt = total - success_cnt
-    invalid_cnt = sum(1 for r in results if r["token_invalid"])
-
-    if success_cnt == total:
-        report_title = f"✅ 嘉立创全部成功({success_cnt}/{total})"
-    elif invalid_cnt > 0 and invalid_cnt == total:
-        report_title = f"❌ 嘉立创 Token 全部失效({invalid_cnt}/{total})"
-    elif success_cnt == 0:
-        report_title = f"❌ 嘉立创全部失败(0/{total})"
-    else:
-        report_title = f"⚠️ 嘉立创部分成功({success_cnt}/{total})"
-
-    lines = [f"# {report_title}", ""]
-    lines.append(f"⏰ 执行时间: {datetime.now():%Y-%m-%d %H:%M:%S}")
-    lines.append(f"📊 账号 {total} 个,✅ {success_cnt},❌ {fail_cnt}")
-    lines.append("")
-    ok_lines = [f"- **[{r['label']}]** {r['message']}"
-                for r in results if r["success"]]
-    fail_lines = [f"- **[{r['label']}]** {r['message']}"
-                  for r in results if not r["success"]]
-    if ok_lines:
-        lines.append("## 成功")
-        lines.extend(ok_lines)
-        lines.append("")
-    if fail_lines:
-        lines.append("## 失败")
-        lines.extend(fail_lines)
-        lines.append("")
-    report = "\n".join(lines).strip()
+    has_expire_warn = any(r.get("expire_warn_num") for r in results)
+    report_title, report = build_report(results)
 
     print("\n" + report)
 
-    if notify_enabled:
-        if notify_only_fail and fail_cnt == 0:
-            print("ℹ️ JLC_NOTIFY_ONLY_FAIL=true 且全部成功,跳过推送")
-        else:
-            send_notify(report_title, report)
-    else:
+    if should_send_notify(notify_enabled, notify_only_fail, fail_cnt, has_expire_warn):
+        send_notify(report_title, report)
+    elif not notify_enabled:
         print("ℹ️ JLC_NOTIFY=false,已禁用推送")
+    else:
+        print("ℹ️ JLC_NOTIFY_ONLY_FAIL=true 且全部成功,跳过推送")
 
     sys.exit(0 if success_cnt > 0 else 1)
 

@@ -20,7 +20,7 @@
 | [PT 签到（Node.js）](pt-checkin/README.md) | 四站 PT 签到，Cookie 失效自动登录 | `task pt-checkin/pt_checkin.js` |
 | [TG签到（tg-signer）](tg-signer-ql/README.md) | Telegram 群/机器人自动签到 | `task tg-signer-ql/tg_signer_ql.py` |
 | [ZodGame 签到](zodgame_checkin/README.md) | 每日签到 + BUX 广告任务 | `task zodgame_checkin/zodgame_checkin.py` |
-| [嘉立创签到](jlc_checkin/README.md) | 每日签到领金豆，第 7 天自动领券 | `task jlc_checkin/jlc_checkin.py` |
+| [嘉立创签到](jlc_checkin/README.md) | 每日签到领金豆，第 7 天自动领券，金豆到期提醒 | `task jlc_checkin/jlc_checkin.py` |
 | [纸鸢下载签到](mybt-checkin-ql/README.md) | 每日签到 + 访问任务，Casdoor 登录 | `task mybt-checkin-ql/mybt_checkin.py` |
 | [福利吧预注册签到](wnflb_checkin/README.md) | 游客预注册，连续签到 30 天转正 | `task wnflb_checkin/wnflb_checkin.py` |
 | [福利吧每日签到](wnflb_fx_checkin/README.md) | 每日签到插件，幂等跳过 + 排名统计 | `task wnflb_fx_checkin/wnflb_fx_checkin.py` |
