@@ -398,7 +398,9 @@ def main() -> int:
         message = ("未配置账号。请设置 MT_TOKEN/MT_USER_ID/MT_UUID "
                    "或 MT_ACCOUNTS（多行 备注|token|uid|uuid|代理）")
         log_error(message)
-        send_notify("❌ 美团签到 配置错误", message)
+        # 配置错误按「失败」走推送开关，和汇总通知保持一致：关掉推送时不发，只在失败才推送时照发
+        if should_send_notify(1):
+            send_notify("❌ 美团签到 配置错误", message)
         return 2
     random.shuffle(accounts)
     results = []

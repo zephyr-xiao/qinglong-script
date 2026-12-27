@@ -340,6 +340,21 @@ class TestCheckModeAndMain(unittest.TestCase):
             self.assertEqual(daily.main(), 2)
         self.assertTrue(sent and "配置错误" in sent[0])
 
+    def test_daily_main_without_accounts_respects_notify_switches(self):
+        # 配置错误属于失败：关掉推送时不发，只在失败才推送时照发
+        cases = (({"MT_NOTIFY": "false"}, False), ({"MT_NOTIFY_ONLY_FAIL": "true"}, True))
+        for env, expect_push in cases:
+            with self.subTest(env=env):
+                sent = []
+                with mock.patch.object(daily, "load_accounts", lambda: []), \
+                        mock.patch.object(daily, "send_notify",
+                                          lambda title, content: sent.append(title)), \
+                        mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(daily.main(), 2)
+                self.assertEqual(bool(sent), expect_push)
+                if sent:
+                    self.assertIn("配置错误", sent[0])
+
     def test_daily_main_success_and_failure(self):
         account = common.Account("主号", "tok", "10086", "", "")
         sent = []
