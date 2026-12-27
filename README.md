@@ -32,6 +32,7 @@
 | [MiniMax Code 签到](minimax_checkin/README.md) | 每日 400 积分，自带 OAuth device flow | `task minimax_checkin/minimax_checkin.py` |
 | [Breeze 积分签到](breeze_checkin/README.md) | BreezeBlue 每日免费积分，多账号 Cookie | `task breeze_checkin/breeze_checkin.py` |
 | [美团签到](meituan_checkin/README.md) | 美团币中心浏览任务 / 明日奖励 + 笔笔返气泡，纯 API | `task meituan_checkin/meituan_daily.py` |
+| [QQ音乐签到](qqmusic_checkin/README.md) | 每日签到 + 金币任务/红包雨 + 会员福利站 + 乐迷勋章 | `task qqmusic_checkin/qqmusic_checkin.py` |
 
 ## 使用方式
 
@@ -71,3 +72,4 @@
 | MiniMax Code 签到 | [Minatoxiaohu/agent-auto-signin](https://github.com/Minatoxiaohu/agent-auto-signin) |
 | Breeze 积分签到 | [mi-tuan/dsh-breeze-claim](https://github.com/mi-tuan/dsh-breeze-claim) |
 | 美团签到 | [Wzhuaboy/qinglong](https://github.com/Wzhuaboy/qinglong)（`meituan/` 目录，原作者 Wzhuaboy） |
+| QQ音乐签到 | [ShuiLiZe/QingLong](https://github.com/ShuiLiZe/QingLong)（上游 [cbywyz/ha-qqmusic-checkin](https://github.com/cbywyz/ha-qqmusic-checkin)、[MaYIHEI/paperclip](https://github.com/MaYIHEI/paperclip)） |

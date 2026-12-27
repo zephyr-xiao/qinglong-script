@@ -14,6 +14,8 @@ cron: 5 8 * * *
 本仓库改动（zephyr_xiao）：
   * 新增「金币红包雨」模块（red_packet_rain，每日 6 个时段各 6 次）
   * 新增「App任务上报」模块（app_task_act_report，TaskActDataReport 可上报任务）
+  * 新增「兑好礼任务」模块（mall_task，浏览商城/查看商品可上报，每日各 3 次）
+  * 新增「金币兑换任务」模块（coin_exchange_task，默认关，花金币兑换后领 200 金币）
   * device/device-daily 子命令的 MuMu 硬编码路径改为环境变量
   * 适配本仓库目录/文档规范
 
@@ -30,6 +32,7 @@ cron: 5 8 * * *
   QQMUSIC_DATA_DIR    选填。缓存目录，默认 /ql/data/qqmusic（青龙持久卷）
   QQMUSIC_PUSH        选填。0 关闭推送
   QQMUSIC_RAIN_KEY    选填。红包雨活动 key，默认 1joIuy
+  QQMUSIC_EXCHANGE_MAX_COST  选填。金币兑换任务自动兑换时单件商品金币上限，默认 50
   QQMUSIC_ADB / QQMUSIC_SERIAL / QQMUSIC_MUMU_DIR / QQMUSIC_CK_FILE
                       选填。device/device-daily 真机自动化子命令使用
 
@@ -123,6 +126,8 @@ DEFAULT_MODULES = {
     "red_packet_rain": True,     # 金币红包雨（每日 6 个时段各 6 次）
     "app_task_act_report": True, # App 任务上报（通知/摇钱树/小组件等可上报类型）
     "daily_task_claim": True,    # 领取「已完成」的每日任务奖励
+    "mall_task": True,           # 兑好礼：浏览商城/查看商品（可上报完成，每天各 3 次）
+    "coin_exchange_task": False, # 金币兑换任务（需真实兑换一件商品，消耗金币，默认关）
     "meal_checkin": False,       # 吃饭打卡，建议单独按饭点调度
     "sleep_checkin": False,      # 睡觉打卡，建议单独按睡觉和起床时间调度
     "coin_lottery_draw": False,  # 金币抽奖（消耗金币，默认关，需显式开启）
@@ -148,6 +153,8 @@ MODULE_LABELS = {
     "red_packet_rain": "金币红包雨",
     "app_task_act_report": "App任务上报",
     "daily_task_claim": "每日任务领奖",
+    "mall_task": "兑好礼任务",
+    "coin_exchange_task": "金币兑换任务",
     "meal_checkin": "吃饭领金币",
     "sleep_checkin": "睡觉领金币",
     "coin_lottery_draw": "金币抽奖",
@@ -2352,6 +2359,24 @@ APP_BEHAVIOR_CANDIDATES = {
     "follow_singer": ["0039zms40xSD5K"],
 }
 
+# 兑好礼（金币商城）任务模块：浏览商城(1005)/查看商品(1006) 与 H5 同款
+# TaskActDataReport(actData=1) 可直接完成（每日各 3 次，共 150+90 金币），
+# 兑换商品(34) 真实兑换后由服务端置为可领。模块号腾讯可能调整，可环境变量覆盖。
+MALL_TASK_MODULE_ID = os.environ.get("QQMUSIC_MALL_TASK_MODULE_ID") or "Z1igNGg"
+MALL_REPORT_TYPES = {1005, 1006}
+MALL_EXCHANGE_CLAIM_TYPE = 34
+
+# 新用户专享福利模块：金币兑换任务(Type 30) 完成任意商品兑换后领 200 金币（周期 5）。
+NEW_USER_TASK_MODULE_ID = os.environ.get("QQMUSIC_NEW_USER_TASK_MODULE_ID") or "Z1aOF3U"
+COIN_EXCHANGE_TASK_TYPE = 30
+# 兑好礼 Tab 的 PageID，用于拉取可兑换商品列表（秒杀热兑 / 金币兑换都在这个 Tab）
+EXCHANGE_PAGE_ID = os.environ.get("QQMUSIC_EXCHANGE_PAGE_ID") or "Zicb9v"
+# 自动兑换时单件商品的金币上限（最便宜的秒杀通常 10~20 金币，防止误兑贵的）
+EXCHANGE_MAX_COST = env_int("QQMUSIC_EXCHANGE_MAX_COST", 50)
+# 兑换下单（ark 交易网关 PlaceOrder）的 comm：H5 抓包为 ct=11 / cv=20090008 / ark_business=ads_earning
+APP_EXCHANGE_COMM = {"ct": 11, "cv": 20090008, "mesh_devops": "DevopsBase",
+                     "ark_business": "ads_earning"}
+
 
 def _app_data(node):
     d = node.get("data") if isinstance(node, dict) else None
@@ -2389,6 +2414,13 @@ def _app_task_label(task):
     if gift:
         return "{} +{}金币".format(name, "/".join(str(g) for g in gift))
     return name
+
+
+def _task_type_num(task):
+    try:
+        return int(task.get("Type") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _parse_floor_tasks(floors):
@@ -3272,6 +3304,272 @@ class AppTasks(object):
         res = Result("app_task_act_report", name, True, detail, skipped=not done)
         return self._with_query_status(res, self._floor_failures, len(FLOOR_PAGES))
 
+    # ---------------- 兑好礼任务（浏览商城 / 查看商品 / 金币兑换） ----------------
+    # 金币中心 H5「兑好礼」Tab（PageID Zicb9v）的「商城任务模块」：
+    #   浏览商城(1005) / 查看商品(1006)：H5 点按钮后走 TaskActDataReport(actData=1)，
+    #     实测 HTTP 可直接上报完成，每天各 3 次（50×3 + 30×3 金币）。
+    #   兑换商品(34)：真实兑换后服务端置为可领，只需领奖。
+    # 新用户专享福利模块（Z1aOF3U）的「金币兑换任务」(30)：完成任意商品兑换后领 200 金币，
+    #   必须真实下单一次（ark.tradecgi.TradeCgi/PlaceOrder，扣金币），所以默认关。
+
+    def _task_module_tasks(self, module_id):
+        """GetTaskModules 拉取指定任务模块，返回带 _actID 的任务列表。"""
+        node = self.c.signed(MOD_ACT_TASK, "GetTaskModules", {
+            "actID": APP_TASK_ACT_ID, "taskModuleIDs": [module_id],
+        }, comm_extra=APP_TASK_COMM)
+        mods = self._query_data(node).get("taskModules")
+        mod = mods.get(module_id) if isinstance(mods, dict) else None
+        if not isinstance(mod, dict) or not isinstance(mod.get("TaskList"), list):
+            raise ValueError("任务模块 {} 缺少 TaskList".format(module_id))
+        return [dict(task, _actID=task.get("_actID") or task.get("ActID") or APP_TASK_ACT_ID)
+                for task in mod["TaskList"] if isinstance(task, dict)]
+
+    def _task_info(self, act_id, task_id):
+        """单任务状态查询（上报/领奖后刷新 State 与 TaskFinishTime）。"""
+        node = self.c.signed(MOD_ACT_TASK, "GetTaskInfos", {
+            "actID": act_id, "taskIDs": [task_id],
+        }, comm_extra=APP_TASK_COMM)
+        infos = _app_data(node).get("taskInfos")
+        info = infos.get(task_id) if isinstance(infos, dict) else None
+        return info if isinstance(info, dict) else {}
+
+    def _report_act_data(self, act_id, task_id):
+        """TaskActDataReport(actData=1)：H5 浏览型任务的同款上报，返回 taskStatusInfo。"""
+        node = self.c.signed(MOD_ACT_TASK, "TaskActDataReport", {
+            "actID": act_id, "taskID": task_id, "actData": 1,
+        }, comm_extra=APP_TASK_COMM)
+        data = _app_data(node)
+        ret = _app_ret(node)
+        if ret not in (0, "0", None):
+            raise QMError("TaskActDataReport 返回业务码 {}".format(ret), ret)
+        return data.get("taskStatusInfo") or {}
+
+    @staticmethod
+    def _exchange_candidates(floors):
+        """从兑好礼楼层里找出可兑换商品（status=1 可兑、productID/skuID 有效），按金币升序。"""
+        found = []
+
+        def walk(obj):
+            if isinstance(obj, dict):
+                if "item" in obj and "cost" in obj and "productID" in obj:
+                    found.append(obj)
+                    return
+                for value in obj.values():
+                    walk(value)
+            elif isinstance(obj, list):
+                for value in obj:
+                    walk(value)
+            elif isinstance(obj, str) and obj.lstrip().startswith("{"):
+                try:
+                    walk(json.loads(obj))
+                except ValueError:
+                    pass
+
+        walk(floors or [])
+        out = []
+        for it in found:
+            try:
+                product_id = str(it.get("productID") or "")
+                sku_id = str(it.get("skuID") or "")
+                cost = int(it.get("cost") or 0)
+                status = int(it.get("status") or 0)
+            except (TypeError, ValueError):
+                continue
+            # status: 0 未知 / 1 可兑换 / 2 已兑换 / 3 已抢光
+            if product_id in ("", "0") or sku_id in ("", "0") or cost <= 0 or status != 1:
+                continue
+            item = it.get("item") if isinstance(it.get("item"), dict) else {}
+            out.append({"productID": product_id, "skuID": sku_id, "cost": cost,
+                        "name": clean_nick(str(item.get("name") or ""))})
+        out.sort(key=lambda x: x["cost"])
+        return out
+
+    def _exchange_floors(self):
+        node = self.c.signed(MOD_FLOOR, "GetFloors", {
+            "Release": 1, "PageID": EXCHANGE_PAGE_ID, "PersonalityMode": 1,
+        }, comm_extra=APP_COIN_COMM)
+        return self._query_data(node).get("Floors") or []
+
+    def mall_task(self, check_only: bool = False) -> Result:
+        """兑好礼·商城任务：浏览商城/查看商品可上报完成（每日各 3 次），兑换商品只领奖。"""
+        key, name = "mall_task", MODULE_LABELS["mall_task"]
+        try:
+            tasks = self._task_module_tasks(MALL_TASK_MODULE_ID)
+        except LoginExpired:
+            raise
+        except Exception as exc:                    # noqa: BLE001
+            return Result(key, name, False, "任务模块查询失败：{}".format(redact(str(exc))[:80]))
+
+        reportable = [t for t in tasks if _task_type_num(t) in MALL_REPORT_TYPES]
+        exchange_claims = [t for t in tasks if _task_type_num(t) == MALL_EXCHANGE_CLAIM_TYPE]
+
+        if check_only:
+            labels = []
+            for t in reportable:
+                state = str(t.get("State"))
+                finished = int(t.get("TaskFinishTime") or 0)
+                total = int(t.get("TaskMaxTimes") or 1)
+                if state == "1" and finished < total:
+                    labels.append("{} 可做（{}/{}）".format(_app_task_label(t), finished, total))
+                elif state == "2":
+                    labels.append("{} 可领".format(_app_task_label(t)))
+            for t in exchange_claims:
+                if str(t.get("State")) == "2":
+                    labels.append("{} 可领".format(_app_task_label(t)))
+            detail = "体检：" + ("可做/可领：" + "、".join(labels) if labels else "暂无可做的商城任务")
+            return Result(key, name, True, detail, skipped=True)
+
+        done, fails, coins = [], [], 0
+
+        def claim(task, act, tid):
+            nonlocal coins
+            try:
+                ret, gain, _ = self._award(act, tid)
+            except LoginExpired:
+                raise
+            except Exception as exc:                # noqa: BLE001 领奖失败按模块失败记
+                fails.append("{}：{}".format(_app_task_label(task), redact(str(exc))[:60]))
+                return False
+            if ret in (CODE_COIN_TASK_CLAIMED, 14816772):
+                return False
+            if ret != 0:
+                fails.append("{} ret={}".format(_app_task_label(task), ret))
+                return False
+            coins += gain
+            done.append(str(_app_task_label(task)))
+            return True
+
+        for task in reportable:
+            act = task.get("_actID") or APP_TASK_ACT_ID
+            tid = task.get("ID")
+            if not tid:
+                continue
+            total = max(1, int(task.get("TaskMaxTimes") or 1))
+            finished = int(task.get("TaskFinishTime") or 0)
+            state = str(task.get("State"))
+            for _ in range(total + 1):
+                if state == "3" or finished >= total:
+                    break
+                if state == "1":
+                    try:
+                        info = self._report_act_data(act, tid)
+                    except LoginExpired:
+                        raise
+                    except Exception as exc:        # noqa: BLE001
+                        fails.append("{}：{}".format(_app_task_label(task), redact(str(exc))[:60]))
+                        break
+                    state = str(info.get("State") or "")
+                if state != "2":
+                    break
+                if not claim(task, act, tid):
+                    break
+                fresh = self._task_info(act, tid)
+                state = str(fresh.get("State") or "")
+                finished = int(fresh.get("TaskFinishTime") or finished + 1)
+                if state != "1":
+                    break
+                sleep(random.uniform(0.5, 1.0))
+
+        for task in exchange_claims:
+            if str(task.get("State")) != "2":
+                continue
+            claim(task, task.get("_actID") or APP_TASK_ACT_ID, task.get("ID"))
+
+        counts = {}
+        for label in done:
+            counts[label] = counts.get(label, 0) + 1
+        if counts:
+            detail = "完成 {} 次：{}".format(
+                len(done), "、".join("{}×{}".format(k, v) if v > 1 else k for k, v in counts.items()))
+            if coins:
+                detail += "（+{} 金币）".format(coins)
+        else:
+            detail = "暂无可做的商城任务"
+        if fails:
+            detail += "；失败 {} 项：{}".format(len(fails), "、".join(fails[:4]))
+        res = Result(key, name, not fails, detail, coins=coins, skipped=not done and not fails)
+        return res
+
+    def coin_exchange_task(self, check_only: bool = False) -> Result:
+        """金币兑换任务：完成任意商品兑换后领 200 金币。默认关（会真实兑换扣金币）。"""
+        key, name = "coin_exchange_task", MODULE_LABELS["coin_exchange_task"]
+        try:
+            tasks = self._task_module_tasks(NEW_USER_TASK_MODULE_ID)
+        except LoginExpired:
+            raise
+        except Exception as exc:                    # noqa: BLE001
+            return Result(key, name, False, "金币兑换任务查询失败：{}".format(redact(str(exc))[:80]))
+        task = next((t for t in tasks if _task_type_num(t) == COIN_EXCHANGE_TASK_TYPE), None)
+        if task is None:
+            return Result(key, name, True, "当前无金币兑换任务（已完成或不在活动期）", skipped=True)
+        act = task.get("_actID") or APP_TASK_ACT_ID
+        tid = task.get("ID")
+        state = str(task.get("State"))
+        if state == "3":
+            return Result(key, name, True, "金币兑换任务已完成", skipped=True)
+        if state == "2":
+            if check_only:
+                return Result(key, name, True, "体检：兑换已完成，待领奖", skipped=True)
+            try:
+                ret, gain, _ = self._award(act, tid)
+            except LoginExpired:
+                raise
+            except Exception as exc:                # noqa: BLE001
+                return Result(key, name, False, "领奖失败：{}".format(redact(str(exc))[:80]))
+            if ret == 0:
+                return Result(key, name, True, "领取金币兑换任务奖励 +{} 金币".format(gain), coins=gain)
+            if ret in (CODE_COIN_TASK_CLAIMED, 14816772):
+                return Result(key, name, True, "金币兑换任务奖励已领过", skipped=True)
+            return Result(key, name, False, "领奖失败 ret={}".format(ret))
+        if state != "1":
+            return Result(key, name, True, "金币兑换任务状态 {}，跳过".format(state), skipped=True)
+
+        # State 1：需要真实兑换一件商品。挑最便宜的可兑商品，超过上限不做。
+        try:
+            candidates = self._exchange_candidates(self._exchange_floors())
+        except LoginExpired:
+            raise
+        except Exception as exc:                    # noqa: BLE001
+            return Result(key, name, False, "兑好礼商品查询失败：{}".format(redact(str(exc))[:80]))
+        affordable = [c for c in candidates if c["cost"] <= EXCHANGE_MAX_COST]
+        if not affordable:
+            cheapest = "，最便宜 {} 金币".format(candidates[0]["cost"]) if candidates else ""
+            return Result(key, name, True, "没有 {} 金币内可兑换的商品{}（QQMUSIC_EXCHANGE_MAX_COST 可调）".format(
+                EXCHANGE_MAX_COST, cheapest), skipped=True)
+        pick = affordable[0]
+        label = "{}（{} 金币）".format(pick["name"] or pick["skuID"], pick["cost"])
+        if check_only:
+            return Result(key, name, True, "体检：将兑换 {} 并领 200 金币（--check 只读）".format(label),
+                          skipped=True)
+        try:
+            self.c.signed("ark.tradecgi.TradeCgi", "PlaceOrder", {
+                "items": [{"productID": pick["productID"], "skuID": pick["skuID"], "quantity": 1}],
+                "totalAmount": 0, "points": pick["cost"],
+            }, comm_extra=APP_EXCHANGE_COMM, cgi_key="PlaceOrder")
+        except LoginExpired:
+            raise
+        except Exception as exc:                    # noqa: BLE001
+            return Result(key, name, False, "兑换下单失败：{}".format(redact(str(exc))[:80]))
+        info = self._task_info(act, tid)
+        if str(info.get("State")) != "2":
+            sleep(1.5)
+            info = self._task_info(act, tid)
+        if str(info.get("State")) != "2":
+            return Result(key, name, False, "已兑换 {}，但任务状态未变为可领（State={}）".format(
+                label, info.get("State") or "?"))
+        try:
+            ret, gain, _ = self._award(act, tid)
+        except LoginExpired:
+            raise
+        except Exception as exc:                    # noqa: BLE001
+            return Result(key, name, False, "已兑换 {}，但领奖异常：{}".format(label, redact(str(exc))[:60]))
+        if ret == 0:
+            return Result(key, name, True, "兑换 {} 后领取任务奖励{}".format(
+                label, " +{} 金币".format(gain) if gain else ""), coins=gain)
+        if ret in (CODE_COIN_TASK_CLAIMED, 14816772):
+            return Result(key, name, True, "兑换 {} 后奖励已领过".format(label), skipped=True)
+        return Result(key, name, False, "已兑换 {}，但领奖失败 ret={}".format(label, ret))
+
     def app_ad_task(self, check_only: bool = False) -> Result:
         return self._pending_app_tasks("app_ad_task", AD_TYPES)
 
@@ -3332,6 +3630,8 @@ MODULE_ORDER = [
     "monthly_gift",
     "vip_lottery",
     "daily_task_claim",
+    "coin_exchange_task",
+    "mall_task",
     "meal_checkin",
     "sleep_checkin",
     "coin_lottery_draw",
