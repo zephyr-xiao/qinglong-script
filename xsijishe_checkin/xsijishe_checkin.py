@@ -161,6 +161,22 @@ DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 Edg/137.0.0.0"
 )
 
+
+def _build_headers(extra: dict | None = None) -> dict:
+    """构造请求头。
+
+    curl_cffi 后端下不覆盖 User-Agent：impersonate 会生成与 TLS 指纹一致的
+    UA / Sec-Ch-Ua，强行覆盖成另一套浏览器的 UA 会造成指纹不一致（Cloudflare
+    可据此判 bot）。requests 回退后端没有内置浏览器头，才补 DEFAULT_UA。
+    """
+    headers = {}
+    if curl_requests is None:
+        headers["User-Agent"] = DEFAULT_UA
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 # Discuz! 登录关键 URL 模板（host 动态替换）
 URL_LOGIN_PARAM = "/member.php?mod=logging&action=login&infloat=yes&frommessage&inajax=1&ajaxtarget=messagelogin"
 URL_SECCODE_IMG = "/misc.php?mod=seccode&update={update}&idhash={seccodehash}"
@@ -535,7 +551,7 @@ def fetch_login_params(host: str, session: requests.Session, debug: bool) -> tup
         url = f"https://{host}{URL_LOGIN_PARAM}"
         resp = session.get(
             url,
-            headers={"User-Agent": DEFAULT_UA},
+            headers=_build_headers(),
             timeout=15,
         )
         if _redirected_to_other_host(resp, host):
@@ -604,12 +620,13 @@ def fetch_captcha_image(host: str, seccodehash: str, session: requests.Session) 
         url = f"https://{host}{URL_SECCODE_IMG.format(update=update_id, seccodehash=seccodehash)}"
         resp = session.get(
             url,
-            headers={
-                "User-Agent": DEFAULT_UA,
+            headers=_build_headers({
                 "Referer": f"https://{host}/member.php?mod=logging&action=login",
-            },
+            }),
             timeout=15,
         )
+        # 403 挑战页 / 5xx 不能当验证码图片交给 OCR，按主机级故障上抛
+        resp.raise_for_status()
         img_b64 = base64.b64encode(resp.content).decode("utf-8")
         return img_b64
     except Exception as e:
@@ -645,10 +662,9 @@ def verify_captcha(host: str, captcha: str, seccodehash: str, session: requests.
         url = f"https://{host}{URL_SECCODE_CHECK.format(seccodehash=seccodehash, captcha=captcha)}"
         resp = session.get(
             url,
-            headers={
-                "User-Agent": DEFAULT_UA,
+            headers=_build_headers({
                 "Referer": f"https://{host}/member.php?mod=logging&action=login",
-            },
+            }),
             timeout=15,
         )
         resp.raise_for_status()
@@ -723,11 +739,10 @@ def do_login(
 
         resp = session.post(
             url,
-            headers={
-                "User-Agent": DEFAULT_UA,
+            headers=_build_headers({
                 "Referer": f"https://{host}/home.php?mod=spacecp&ac=credit&showcredit=1",
                 "Content-Type": "application/x-www-form-urlencoded",
-            },
+            }),
             data=payload,
             timeout=15,
         )
@@ -847,7 +862,7 @@ def check_cookie_valid(host: str, session: requests.Session) -> bool:
         url = f"https://{host}{URL_CHECK_COOKIE}"
         resp = session.get(
             url,
-            headers={"User-Agent": DEFAULT_UA},
+            headers=_build_headers(),
             timeout=15,
         )
         if _redirected_to_other_host(resp, host):
@@ -880,10 +895,9 @@ def fetch_sign_hash(host: str, session: requests.Session, debug: bool) -> str | 
         url = f"https://{host}{URL_SIGN_PAGE}"
         resp = session.get(
             url,
-            headers={
-                "User-Agent": DEFAULT_UA,
+            headers=_build_headers({
                 "X-Requested-With": "XMLHttpRequest",
-            },
+            }),
             timeout=15,
         )
         if _redirected_to_other_host(resp, host):
@@ -957,11 +971,10 @@ def do_signin(host: str, sign_hash: str, session: requests.Session, debug: bool)
         url = f"https://{host}{URL_SIGN_DO}"
         resp = session.post(
             url,
-            headers={
-                "User-Agent": DEFAULT_UA,
+            headers=_build_headers({
                 "Referer": f"https://{host}{URL_SIGN_PAGE}",
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            },
+            }),
             data=f"formhash={sign_hash}",
             timeout=15,
         )
@@ -1019,10 +1032,9 @@ def fetch_sign_stats(host: str, session: requests.Session, debug: bool) -> str:
         url = f"https://{host}{URL_SIGN_PAGE}"
         resp = session.get(
             url,
-            headers={
-                "User-Agent": DEFAULT_UA,
+            headers=_build_headers({
                 "X-Requested-With": "XMLHttpRequest",
-            },
+            }),
             timeout=15,
         )
         if _redirected_to_other_host(resp, host):
@@ -1129,6 +1141,7 @@ def _result(success: bool, reason: str, message: str, label: str, host: str) -> 
       ok              签到成功或今日已签
       login_failed    登录失败（连续 2 次即熔断，避免触发站点验证码）
       login_locked    密码错误次数过多被临时锁定（立即中止，不再换域名）
+      cf_challenge    命中 Cloudflare 人机验证挑战页（当前出口无法自动通过）
       cookie_invalid  提供的 Cookie 已失效
       sign_param_failed  拿不到签到 formhash
       sign_failed     签到接口明确返回失败
@@ -1144,8 +1157,10 @@ def _new_session(proxy: str = "") -> requests.Session:
 
     优先用 curl_cffi 模拟 Chrome 的 TLS/HTTP2 指纹：站点前置 Cloudflare，容器里
     标准 requests（OpenSSL 3.0）的指纹会被判定为 bot 并下发 JS 挑战页
-    （cf-mitigated: challenge），重试无法通过；curl_cffi 指纹下 CF 只给普通 cookie
-    门槛，同 session 重试即放行。未安装 curl_cffi 时回退 requests。
+    （cf-mitigated: challenge），重试无法通过；curl_cffi 指纹下 CF 通常只给普通
+    cookie 门槛，同 session 重试即放行。站点提高安全级别时会改对所有非浏览器客户端
+    下发 Turnstile 人机验证（需更换出口 IP 或等待站点放宽），此会话会标记
+    cf_challenged 供上层给出明确失败原因。未安装 curl_cffi 时回退 requests。
 
     trust_env 关闭后 requests 不再静默读系统环境/注册表代理（Windows 上会击穿
     SIJISHE_PROXY > 青龙全局代理 > 直连的优先级链）；仅当确系 SSL 握手失败时
@@ -1164,6 +1179,9 @@ def _new_session(proxy: str = "") -> requests.Session:
         session.proxies.update({"http": proxy, "https": proxy})
     _orig_request = session.request
     state = {"downgraded": False, "challenge_warned": False}
+    # 标记本会话是否收到过 CF 挑战页：上层据此把失败原因从「网络不可用」改报为
+    # 「Cloudflare 人机验证拦截」，避免误导排查方向
+    session.cf_challenged = False
 
     def _request(method, url, **kwargs):
         attempt = 0
@@ -1184,17 +1202,21 @@ def _new_session(proxy: str = "") -> requests.Session:
                 except Exception:
                     pass
                 continue
+            if _is_cf_challenge(resp):
+                # JS 挑战页重试无意义，直接返回交给上层按主机级故障处理；
+                # 无论第几次尝试、状态码是否在重试集合内都要识别并打标
+                session.cf_challenged = True
+                if not state["challenge_warned"]:
+                    state["challenge_warned"] = True
+                    hint = ("可能是站点启用了更严格的人机验证（Turnstile），"
+                            "也可能是出口 IP 或 curl_cffi 指纹被识别；"
+                            "请更换 SIJISHE_PROXY/全局代理出口，并确认 curl_cffi 版本"
+                            if curl_requests is not None
+                            else "请安装 curl_cffi 并确认出口代理可用")
+                    print(f"   ⚠️ 收到 Cloudflare 挑战页（cf-mitigated: challenge），"
+                          f"当前 HTTP 后端: {HTTP_BACKEND}；{hint}")
+                return resp
             if resp.status_code in _RETRY_HTTP_STATUS and attempt < MAX_TRANSIENT_RETRY:
-                if _is_cf_challenge(resp):
-                    # JS 挑战页重试无意义，直接返回交给上层按主机级故障处理
-                    if not state["challenge_warned"]:
-                        state["challenge_warned"] = True
-                        hint = ("请检查 curl_cffi 版本是否被站点新指纹规则识别"
-                                if curl_requests is not None else "请安装 curl_cffi 后重试")
-                        print(f"   ⚠️ 收到 Cloudflare 挑战页（cf-mitigated: challenge），"
-                              f"TLS 指纹被判定为 bot，同会话重试无法通过；"
-                              f"当前 HTTP 后端: {HTTP_BACKEND}（{hint}）")
-                    return resp
                 # Discuz 业务响应（登录 XML / System Error 页）重试不会恢复，
                 # 反而会把一次成功的登录变成多次重复请求
                 if _is_discuz_xml_response(resp) or _is_discuz_system_error(resp):
@@ -1207,6 +1229,17 @@ def _new_session(proxy: str = "") -> requests.Session:
     return session
 
 
+def _host_level_result(session, label: str, host: str) -> dict | None:
+    """主机级失败结果：会话命中过 CF 挑战页时返回明确原因，否则 None 交给上层换域名。"""
+    if getattr(session, "cf_challenged", False):
+        return _result(
+            False, "cf_challenge",
+            f"⚠️ [{host}] 站点 Cloudflare 人机验证拦截"
+            "（当前出口无法自动通过，请更换代理出口或稍后重试）",
+            label, host)
+    return None
+
+
 def _try_signin_with_host(
     account: dict,
     host: str,
@@ -1215,7 +1248,10 @@ def _try_signin_with_host(
     proxy: str,
 ) -> dict | None:
     """
-    在指定 host 上尝试完成签到。返回结果 dict；网络/域名异常（含登录参数提取失败）返回 None（可换域名重试）。
+    在指定 host 上尝试完成签到。
+
+    返回结果 dict；未命中 CF 挑战的主机级异常（含登录参数提取失败）返回 None
+    （由上层换域名重试），命中过 Cloudflare 挑战页则返回 reason=cf_challenge。
     """
     label = account["label"]
 
@@ -1233,7 +1269,7 @@ def _try_signin_with_host(
         except Exception as e:
             if _is_host_level_error(e):
                 print(f"   ⚠️ [{host}] Cookie 检测站点异常: {e}")
-                return None  # 换域名重试
+                return _host_level_result(session, label, host)  # 未命中挑战时返回 None 换域名
             raise
 
         print(f"   ✅ [{host}] Cookie 有效")
@@ -1242,11 +1278,11 @@ def _try_signin_with_host(
             sign_hash = fetch_sign_hash(host, session, debug)
         except LoginParamError as e:
             print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
-            return None
+            return _host_level_result(session, label, host)
         except Exception as e:
             if _is_host_level_error(e):
                 print(f"   ⚠️ [{host}] 获取签到参数站点异常: {e}")
-                return None
+                return _host_level_result(session, label, host)
             raise
 
         if not sign_hash:
@@ -1258,7 +1294,7 @@ def _try_signin_with_host(
         except Exception as e:
             if _is_host_level_error(e):
                 print(f"   ⚠️ [{host}] 签到请求站点异常: {e}")
-                return None
+                return _host_level_result(session, label, host)
             raise
 
         if result["status"] == "not_logged_in":
@@ -1307,11 +1343,14 @@ def _try_signin_with_host(
                 except LoginParamError as e:
                     # 签到参数提取失败疑似域名异常 → 直接切换备用域名，无需在同一域名上重新登录
                     print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
-                    return None
+                    return _host_level_result(session, label, host)
                 except Exception as e:
+                    if getattr(session, "cf_challenged", False):
+                        print(f"   ⚠️ [{host}] 缓存 Cookie 检测命中 Cloudflare 挑战页，跳过重新登录")
+                        return _host_level_result(session, label, host)
                     if isinstance(e, HostLevelError):
                         print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
-                        return None
+                        return _host_level_result(session, label, host)
                     if _is_host_level_error(e):
                         print(f"   ⚠️ [{host}] 缓存 Cookie 检测站点异常，尝试重新登录...")
                     else:
@@ -1333,14 +1372,17 @@ def _try_signin_with_host(
             return _result(False, "login_locked", f"❌ {e}", label, host)
         except LoginParamError as e:
             print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
-            return None
+            return _host_level_result(session, label, host)
         except Exception as e:
             if _is_host_level_error(e):
                 print(f"   ⚠️ [{host}] 登录站点异常: {e}")
-                return None
+                return _host_level_result(session, label, host)
             raise
 
         if not login_ok:
+            # 验证码链路等路径可能已命中挑战页，优先报 cf_challenge 而非 login_failed
+            if getattr(session, "cf_challenged", False):
+                return _host_level_result(session, label, host)
             return _result(False, "login_failed", "❌ 登录失败", label, host)
 
         # 签到
@@ -1348,11 +1390,11 @@ def _try_signin_with_host(
             sign_hash = fetch_sign_hash(host, session, debug)
         except LoginParamError as e:
             print(f"   ⚠️ [{host}] {e}，尝试切换备用域名...")
-            return None
+            return _host_level_result(session, label, host)
         except Exception as e:
             if _is_host_level_error(e):
                 print(f"   ⚠️ [{host}] 获取签到参数站点异常: {e}")
-                return None
+                return _host_level_result(session, label, host)
             raise
 
         if not sign_hash:
@@ -1363,7 +1405,7 @@ def _try_signin_with_host(
         except Exception as e:
             if _is_host_level_error(e):
                 print(f"   ⚠️ [{host}] 签到请求站点异常: {e}")
-                return None
+                return _host_level_result(session, label, host)
             raise
 
         success = result["status"] in ("success", "already")
@@ -1409,6 +1451,7 @@ def run_one_account(
     ordered = _order_hosts(hosts, run_state.get("preferred_host"))
     login_failures = 0
     last_result = None
+    cf_seen = None
 
     while True:
         for idx, host in enumerate(ordered):
@@ -1436,6 +1479,12 @@ def run_one_account(
                 # 密码错误次数过多：所有镜像共用同一后端与出口 IP，换域名只会继续撞锁
                 return result
 
+            if result.get("reason") == "cf_challenge":
+                # 站点 Cloudflare 挑战页：换域名也一样被拦，先试完所有镜像再给明确原因
+                cf_seen = result
+                last_result = result
+                continue
+
             if result.get("reason") == "login_failed":
                 login_failures += 1
                 last_result = result
@@ -1452,8 +1501,11 @@ def run_one_account(
             # 其它业务失败（Cookie 失效、签到接口明确失败等）→ 换域名无意义，直接返回
             return result
 
-        # 所有候选域名都试过：必要时用 Playwright 兜底找一次新域名
-        if run_state.get("allow_fallback") and not run_state.get("playwright_tried"):
+        # 所有候选域名都试过：必要时用 Playwright 兜底找一次新域名。
+        # 已确认是 Cloudflare 人机验证拦截时换域名/找新域名都无效，跳过兜底省时间
+        cf_blocked = bool(cf_seen or (last_result and last_result.get("reason") == "cf_challenge"))
+        if (run_state.get("allow_fallback") and not run_state.get("playwright_tried")
+                and not cf_blocked):
             run_state["playwright_tried"] = True
             fresh_hosts = _fetch_hosts_via_playwright()
             new_hosts = [h for h in fresh_hosts if h not in ordered]
@@ -1463,6 +1515,10 @@ def run_one_account(
                 continue
         break
 
+    # 混合失败时保留已观测到的 CF 拦截信息，不被后续「网络不可用」覆盖
+    if cf_seen and (last_result is None
+                    or last_result.get("reason") in ("host_unreachable", "exception")):
+        return cf_seen
     if last_result:
         return last_result
     return _result(False, "all_hosts_failed", "❌ 所有域名均不可达", label,

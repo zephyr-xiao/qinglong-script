@@ -475,6 +475,27 @@ class TestIsCfChallenge(unittest.TestCase):
         self.assertFalse(msc._is_cf_challenge(types.SimpleNamespace()))
 
 
+class TestBuildHeaders(unittest.TestCase):
+    """curl_cffi 路径不覆盖 UA（保持 TLS/UA/CH 一致），requests 回退才补 DEFAULT_UA。"""
+
+    def test_curl_cffi_mode_omits_user_agent(self):
+        with mock.patch.object(msc, "curl_requests", object()):
+            headers = msc._build_headers({"Referer": "https://example.com/"})
+        self.assertNotIn("User-Agent", headers)
+        self.assertEqual(headers["Referer"], "https://example.com/")
+
+    def test_requests_fallback_adds_user_agent(self):
+        with mock.patch.object(msc, "curl_requests", None):
+            headers = msc._build_headers()
+        self.assertEqual(headers["User-Agent"], msc.DEFAULT_UA)
+
+    def test_extra_headers_preserved(self):
+        with mock.patch.object(msc, "curl_requests", None):
+            headers = msc._build_headers({"X-Requested-With": "XMLHttpRequest"})
+        self.assertEqual(headers["User-Agent"], msc.DEFAULT_UA)
+        self.assertEqual(headers["X-Requested-With"], "XMLHttpRequest")
+
+
 class TestTransientHttpError(unittest.TestCase):
     """403 是 cookie 门槛、5xx 是边缘抖动，都属可重试的主机级故障。"""
 
@@ -710,6 +731,114 @@ class TestRunOneAccount(unittest.TestCase):
         self.assertEqual(result["reason"], "login_locked")
         self.assertEqual(calls, ["a.com"])
 
+    def test_cf_challenge_tries_all_hosts_then_reports(self):
+        """CF 挑战页下换域名无效但会试完所有镜像，最后报明确的 cf_challenge 原因。"""
+        calls = []
+
+        def fake(account, host, cache, debug, proxy):
+            calls.append(host)
+            return msc._result(False, "cf_challenge", f"⚠️ [{host}] 人机验证拦截", "label", host)
+
+        with mock.patch.object(msc, "_try_signin_with_host", side_effect=fake), \
+                mock.patch.object(msc, "_fetch_hosts_via_playwright") as pw, quiet():
+            result = msc.run_one_account(self.account, ["a.com", "b.com"], {}, False, "",
+                                         {"allow_fallback": True})
+        self.assertEqual(result["reason"], "cf_challenge")
+        self.assertIn("人机验证", result["message"])
+        self.assertEqual(calls, ["a.com", "b.com"])
+        pw.assert_not_called()  # 已确认被 CF 拦截，不再用 Playwright 找新域名
+
+    def test_cf_challenge_survives_mixed_unreachable(self):
+        """CF 拦截与网络异常混合时，最终仍保留 cf_challenge 原因并跳过兜底。"""
+        def fake(account, host, cache, debug, proxy):
+            if host == "a.com":
+                return msc._result(False, "cf_challenge", "⚠️ [a.com] 人机验证拦截", "label", host)
+            return None
+
+        with mock.patch.object(msc, "_try_signin_with_host", side_effect=fake), \
+                mock.patch.object(msc, "_fetch_hosts_via_playwright") as pw, quiet():
+            result = msc.run_one_account(self.account, ["a.com", "b.com"], {}, False, "",
+                                         {"allow_fallback": True})
+        self.assertEqual(result["reason"], "cf_challenge")
+        self.assertIn("a.com", result["message"])
+        pw.assert_not_called()
+
+
+class TestTrySigninWithHost(unittest.TestCase):
+    """_try_signin_with_host 遇 CF 挑战时的分支行为（全部 mock）。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="sjs_test_")
+        self.cache_file = Path(self.tmpdir) / "xsijishe_cookie.json"
+        self._patch = mock.patch.object(msc, "COOKIE_FILE", self.cache_file)
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+
+    def _cred_account(self):
+        return {"type": "credential", "email": "a@mail.com", "password": "pw",
+                "label": "账号 1 [a***l@mail.com]"}
+
+    @staticmethod
+    def _fake_session(cf_challenged=True):
+        session = types.SimpleNamespace(cf_challenged=cf_challenged)
+        session.cookies = types.SimpleNamespace(set=lambda *a, **k: None)
+        return session
+
+    def test_cached_cookie_hits_cf_challenge_keeps_cache(self):
+        with quiet():
+            msc.write_cookie_cache("a@mail.com", "sid=1")
+        cache = msc.read_cookie_cache()
+        session = self._fake_session(True)
+        with mock.patch.object(msc, "_new_session", return_value=session), \
+                mock.patch.object(msc, "check_cookie_valid",
+                                  side_effect=FakeHTTPError(403)), \
+                mock.patch.object(msc, "login_with_retry") as login, \
+                quiet():
+            result = msc._try_signin_with_host(self._cred_account(), "a.com", cache, False, "")
+        self.assertEqual(result["reason"], "cf_challenge")
+        login.assert_not_called()
+        self.assertIn("a@mail.com", cache)
+        self.assertIn("a@mail.com", msc.read_cookie_cache())
+
+    def test_cookie_mode_hits_cf_challenge(self):
+        account = {"type": "cookie", "cookie": REAL_COOKIE, "label": "账号 1 [Cookie]"}
+        session = self._fake_session(True)
+        with mock.patch.object(msc, "_new_session", return_value=session), \
+                mock.patch.object(msc, "check_cookie_valid",
+                                  side_effect=FakeHTTPError(403)), \
+                quiet():
+            result = msc._try_signin_with_host(account, "a.com", {}, False, "")
+        self.assertEqual(result["reason"], "cf_challenge")
+
+    def test_login_param_error_with_challenge_returns_cf_challenge(self):
+        session = self._fake_session(True)
+        with mock.patch.object(msc, "_new_session", return_value=session), \
+                mock.patch.object(msc, "login_with_retry",
+                                  side_effect=msc.LoginParamError("获取登录参数失败: HTTP Error 403")), \
+                quiet():
+            result = msc._try_signin_with_host(self._cred_account(), "a.com", {}, False, "")
+        self.assertEqual(result["reason"], "cf_challenge")
+
+    def test_login_false_with_challenge_returns_cf_challenge(self):
+        """验证码链路等路径返回登录失败时，若已命中挑战页应报 cf_challenge 而非 login_failed。"""
+        session = self._fake_session(True)
+        with mock.patch.object(msc, "_new_session", return_value=session), \
+                mock.patch.object(msc, "login_with_retry", return_value=False), \
+                quiet():
+            result = msc._try_signin_with_host(self._cred_account(), "a.com", {}, False, "")
+        self.assertEqual(result["reason"], "cf_challenge")
+
+    def test_non_challenge_host_error_returns_none(self):
+        account = {"type": "cookie", "cookie": REAL_COOKIE, "label": "账号 1 [Cookie]"}
+        session = self._fake_session(False)
+        with mock.patch.object(msc, "_new_session", return_value=session), \
+                mock.patch.object(msc, "check_cookie_valid",
+                                  side_effect=FakeHTTPError(403)), \
+                quiet():
+            self.assertIsNone(msc._try_signin_with_host(account, "a.com", {}, False, ""))
+
 
 class TestCookieCache(unittest.TestCase):
     def setUp(self):
@@ -762,6 +891,7 @@ class TestNewSession(unittest.TestCase):
         s = msc._new_session("")
         self.assertFalse(s.trust_env)
         self.assertTrue(s.verify)
+        self.assertFalse(s.cf_challenged)
 
     def test_proxy_applied(self):
         s = msc._new_session("http://127.0.0.1:7890")
@@ -825,7 +955,53 @@ class TestNewSession(unittest.TestCase):
             resp = s.get("https://example.com/")
         self.assertIs(resp, r_challenge)
         self.assertEqual(m.call_count, 1)
+        self.assertTrue(s.cf_challenged)
         sleep.assert_not_called()
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_normal_response_does_not_mark_cf_challenged(self):
+        r200 = mock.MagicMock(status_code=200, headers={})
+        with mock.patch.object(msc._SESSION_CLS, "request", return_value=r200):
+            s = msc._new_session("")
+            s.get("https://example.com/")
+        self.assertFalse(s.cf_challenged)
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_cf_challenge_detected_on_final_attempt(self):
+        """前两次是普通可重试响应、最后一次才挑战页时也要识别并打标。"""
+        r403 = mock.MagicMock(status_code=403, headers={})
+        r502 = mock.MagicMock(status_code=502, headers={})
+        r_challenge = mock.MagicMock(status_code=403,
+                                     headers={"cf-mitigated": "challenge"})
+        with mock.patch.object(msc._SESSION_CLS, "request",
+                               side_effect=[r403, r502, r_challenge]) as m, \
+                mock.patch.object(msc.time, "sleep"):
+            s = msc._new_session("")
+            resp = s.get("https://example.com/")
+        self.assertIs(resp, r_challenge)
+        self.assertEqual(m.call_count, msc.MAX_TRANSIENT_RETRY)
+        self.assertTrue(s.cf_challenged)
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_cf_challenge_detected_outside_retry_statuses(self):
+        """挑战页状态码不在重试集合内（如 525）也要识别并打标。"""
+        r_challenge = mock.MagicMock(status_code=525,
+                                     headers={"cf-mitigated": "challenge"})
+        with mock.patch.object(msc._SESSION_CLS, "request", return_value=r_challenge) as m:
+            s = msc._new_session("")
+            resp = s.get("https://example.com/")
+        self.assertIs(resp, r_challenge)
+        self.assertEqual(m.call_count, 1)
+        self.assertTrue(s.cf_challenged)
+
+    def test_host_level_result_reports_cf_challenge_only_when_marked(self):
+        sess = types.SimpleNamespace(cf_challenged=True)
+        res = msc._host_level_result(sess, "账号 1 [Cookie]", "a.com")
+        self.assertEqual(res["reason"], "cf_challenge")
+        self.assertIn("人机验证", res["message"])
+        self.assertIsNone(msc._host_level_result(
+            types.SimpleNamespace(cf_challenged=False), "label", "a.com"))
+        self.assertIsNone(msc._host_level_result(types.SimpleNamespace(), "label", "a.com"))
 
     @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
     def test_transient_status_retry_exhausted(self):
