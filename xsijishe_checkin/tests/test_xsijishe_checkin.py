@@ -250,9 +250,10 @@ class TestOrderHosts(unittest.TestCase):
         self.assertEqual(msc._order_hosts(["a.com", "b.com", "c.com"], "c.com"),
                          ["c.com", "a.com", "b.com"])
 
-    def test_preferred_not_in_list(self):
+    def test_preferred_not_in_list_prepended(self):
+        """放行 Cookie 签发自新镜像域名时也要排到最前，不能静默丢弃。"""
         self.assertEqual(msc._order_hosts(["a.com", "b.com"], "z.com"),
-                         ["a.com", "b.com"])
+                         ["z.com", "a.com", "b.com"])
 
     def test_no_preferred(self):
         self.assertEqual(msc._order_hosts(["a.com"], None), ["a.com"])
@@ -476,11 +477,11 @@ class TestIsCfChallenge(unittest.TestCase):
 
 
 class TestBuildHeaders(unittest.TestCase):
-    """curl_cffi 路径不覆盖 UA（保持 TLS/UA/CH 一致），requests 回退才补 DEFAULT_UA。"""
+    """curl_cffi 路径默认不覆盖 UA（保持 TLS/UA/CH 一致），有 CF 放行 UA 时优先用它。"""
 
     def test_curl_cffi_mode_omits_user_agent(self):
         with mock.patch.object(msc, "curl_requests", object()):
-            headers = msc._build_headers({"Referer": "https://example.com/"})
+            headers = msc._build_headers(None, {"Referer": "https://example.com/"})
         self.assertNotIn("User-Agent", headers)
         self.assertEqual(headers["Referer"], "https://example.com/")
 
@@ -491,9 +492,137 @@ class TestBuildHeaders(unittest.TestCase):
 
     def test_extra_headers_preserved(self):
         with mock.patch.object(msc, "curl_requests", None):
-            headers = msc._build_headers({"X-Requested-With": "XMLHttpRequest"})
+            headers = msc._build_headers(None, {"X-Requested-With": "XMLHttpRequest"})
         self.assertEqual(headers["User-Agent"], msc.DEFAULT_UA)
         self.assertEqual(headers["X-Requested-With"], "XMLHttpRequest")
+
+    def test_cf_clearance_user_agent_overrides_backend_default(self):
+        """携带 cf_clearance 时必须发送签发时的浏览器 UA（与 Cookie 绑定）。"""
+        session = types.SimpleNamespace(cf_user_agent="Mozilla/5.0 Chrome/159.0.0.0")
+        with mock.patch.object(msc, "curl_requests", object()):
+            headers = msc._build_headers(session)
+        self.assertEqual(headers["User-Agent"], "Mozilla/5.0 Chrome/159.0.0.0")
+
+    def test_cf_clearance_ua_syncs_client_hints(self):
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
+        session = types.SimpleNamespace(cf_user_agent=ua)
+        with mock.patch.object(msc, "curl_requests", object()):
+            headers = msc._build_headers(session)
+        self.assertIn("Chromium\";v=\"159\"", headers["sec-ch-ua"])
+        self.assertIn("Google Chrome\";v=\"159\"", headers["sec-ch-ua"])
+        self.assertEqual(headers["sec-ch-ua-platform"], "\"Windows\"")
+        self.assertEqual(headers["sec-ch-ua-mobile"], "?0")
+
+    def test_cf_clearance_edge_ua_client_hints(self):
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0")
+        hints = msc._cf_client_hints(ua)
+        self.assertIn("Microsoft Edge\";v=\"143\"", hints["sec-ch-ua"])
+        self.assertEqual(hints["sec-ch-ua-platform"], "\"Windows\"")
+
+    def test_cf_clearance_ua_overrides_requests_fallback_default(self):
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
+        session = types.SimpleNamespace(cf_user_agent=ua)
+        with mock.patch.object(msc, "curl_requests", None):
+            headers = msc._build_headers(session)
+        self.assertEqual(headers["User-Agent"], ua)
+        self.assertNotEqual(headers["User-Agent"], msc.DEFAULT_UA)
+
+
+class TestCfClearanceCache(unittest.TestCase):
+    """Cloudflare 放行 Cookie（cf_clearance + UA）缓存读取与注入。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="sjs_cf_")
+        self.cf_file = Path(self.tmpdir) / "xsijishe_cf_cookie.json"
+        self._patch = mock.patch.object(msc, "CF_CLEARANCE_FILE", self.cf_file)
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+
+    def _write(self, data):
+        self.cf_file.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_missing_file_returns_empty(self):
+        self.assertEqual(msc.read_cf_clearance(), {})
+
+    def test_valid_file_returns_fields(self):
+        self._write({"cf_clearance": "abc", "user_agent": "UA/1",
+                     "host": "sjsdd.com", "update_time": "2026-12-29 02:00:00"})
+        cf = msc.read_cf_clearance()
+        self.assertEqual(cf["cf_clearance"], "abc")
+        self.assertEqual(cf["user_agent"], "UA/1")
+        self.assertEqual(cf["host"], "sjsdd.com")
+        self.assertEqual(cf["update_time"], "2026-12-29 02:00:00")
+
+    def test_missing_required_fields_ignored(self):
+        self._write({"cf_clearance": "abc"})
+        with quiet():
+            self.assertEqual(msc.read_cf_clearance(), {})
+        self._write({"user_agent": "UA/1"})
+        with quiet():
+            self.assertEqual(msc.read_cf_clearance(), {})
+
+    def test_invalid_json_ignored(self):
+        self.cf_file.write_text("{not json", encoding="utf-8")
+        with quiet():
+            self.assertEqual(msc.read_cf_clearance(), {})
+
+    def test_non_dict_json_ignored(self):
+        self._write(["not", "a", "dict"])
+        with quiet():
+            self.assertEqual(msc.read_cf_clearance(), {})
+
+    def test_missing_optional_fields_default_empty(self):
+        self._write({"cf_clearance": "abc", "user_agent": "UA/1"})
+        cf = msc.read_cf_clearance()
+        self.assertEqual(cf["host"], "")
+        self.assertEqual(cf["update_time"], "")
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_new_session_injects_cf_cookie_and_ua(self):
+        cf = {"cf_clearance": "abc", "user_agent": "UA/1"}
+        s = msc._new_session("", cf)
+        self.assertEqual(s.cookies.get("cf_clearance"), "abc")
+        self.assertEqual(s.cf_user_agent, "UA/1")
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_new_session_without_cf_has_empty_ua(self):
+        s = msc._new_session("")
+        self.assertEqual(s.cf_user_agent, "")
+        self.assertIsNone(s.cookies.get("cf_clearance"))
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_new_session_ua_only_without_cookie_ignored(self):
+        """只给 user_agent 没给 cf_clearance 时不应覆盖 UA。"""
+        s = msc._new_session("", {"user_agent": "UA/ONLY"})
+        self.assertEqual(s.cf_user_agent, "")
+        self.assertIsNone(s.cookies.get("cf_clearance"))
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_cached_cookie_does_not_override_cf_clearance(self):
+        """旧账号 Cookie 缓存里的 cf_clearance 不能覆盖放行 Cookie 文件的新值。"""
+        s = msc._new_session("", {"cf_clearance": "new", "user_agent": "UA/1"})
+        msc.apply_cookies(s, "cf_clearance=old; SgL6_2132_auth=abc")
+        self.assertEqual(s.cookies.get("cf_clearance"), "new")
+        cached = msc.get_session_cookies_str(s)
+        self.assertIn("SgL6_2132_auth=abc", cached)
+        self.assertNotIn("cf_clearance", cached)
+
+    @unittest.skipUnless(_HAS_REQUESTS or _HAS_CURL_CFFI, "需要真实 HTTP 库")
+    def test_cf_cookies_filtered_from_cache_string(self):
+        s = msc._new_session("", {"cf_clearance": "new", "user_agent": "UA/1"})
+        s.cookies.set("cf_chl_rc_ni", "1")
+        s.cookies.set("__cf_bm", "x")
+        s.cookies.set("server_session_x", "ok")
+        cached = msc.get_session_cookies_str(s)
+        self.assertNotIn("cf_clearance", cached)
+        self.assertNotIn("cf_chl_rc_ni", cached)
+        self.assertNotIn("__cf_bm", cached)
+        self.assertIn("server_session_x=ok", cached)
 
 
 class TestTransientHttpError(unittest.TestCase):
@@ -606,7 +735,7 @@ class TestRunOneAccount(unittest.TestCase):
         state = {}
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             # 域名不可达时真实契约是返回 None（_try_signin_with_host 的约定）
             return _ok(host) if host == "b.com" else None
@@ -620,7 +749,7 @@ class TestRunOneAccount(unittest.TestCase):
     def test_preferred_host_tried_first(self):
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             return _ok(host)
 
@@ -633,7 +762,7 @@ class TestRunOneAccount(unittest.TestCase):
         """同一账号连续 2 次登录失败即中止，不再遍历第三个域名。"""
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             return _login_failed(host)
 
@@ -648,7 +777,7 @@ class TestRunOneAccount(unittest.TestCase):
         """Cookie 失效属业务失败，换域名无意义，只试一个域名。"""
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             return msc._result(False, "cookie_invalid", "❌ Cookie 已失效", "label", host)
 
@@ -659,7 +788,7 @@ class TestRunOneAccount(unittest.TestCase):
     def test_playwright_fallback_used_when_all_hosts_fail(self):
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             return _ok(host) if host == "new.com" else None
 
@@ -672,7 +801,7 @@ class TestRunOneAccount(unittest.TestCase):
 
     def test_playwright_fallback_skipped_when_disabled(self):
         """手动锁定 SIJISHE_HOST 时不应触发 Playwright 兜底。"""
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             return None
 
         with mock.patch.object(msc, "_fetch_hosts_via_playwright") as pw:
@@ -684,7 +813,7 @@ class TestRunOneAccount(unittest.TestCase):
         pw.assert_not_called()
 
     def test_all_hosts_failed_result(self):
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             return None
 
         result = self._run(["a.com"], fake, {"allow_fallback": False})
@@ -694,7 +823,7 @@ class TestRunOneAccount(unittest.TestCase):
         """主机级故障（403/520/TLS）只换域名，不能累加登录失败熔断。"""
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             return None
 
@@ -708,7 +837,7 @@ class TestRunOneAccount(unittest.TestCase):
         """两次主机级故障 + 两次真实登录失败 → 只在第 2 次真实失败时熔断。"""
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             if host in ("a.com", "b.com"):
                 return None
@@ -723,7 +852,7 @@ class TestRunOneAccount(unittest.TestCase):
         """密码错误次数过多时立即中止，不再切域名继续撞锁。"""
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             return msc._result(False, "login_locked", "❌ 密码错误次数过多", "label", host)
 
@@ -735,7 +864,7 @@ class TestRunOneAccount(unittest.TestCase):
         """CF 挑战页下换域名无效但会试完所有镜像，最后报明确的 cf_challenge 原因。"""
         calls = []
 
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             calls.append(host)
             return msc._result(False, "cf_challenge", f"⚠️ [{host}] 人机验证拦截", "label", host)
 
@@ -750,7 +879,7 @@ class TestRunOneAccount(unittest.TestCase):
 
     def test_cf_challenge_survives_mixed_unreachable(self):
         """CF 拦截与网络异常混合时，最终仍保留 cf_challenge 原因并跳过兜底。"""
-        def fake(account, host, cache, debug, proxy):
+        def fake(account, host, cache, debug, proxy, cf_clearance=None):
             if host == "a.com":
                 return msc._result(False, "cf_challenge", "⚠️ [a.com] 人机验证拦截", "label", host)
             return None
@@ -839,6 +968,17 @@ class TestTrySigninWithHost(unittest.TestCase):
                 quiet():
             self.assertIsNone(msc._try_signin_with_host(account, "a.com", {}, False, ""))
 
+    def test_cf_clearance_passed_to_session(self):
+        account = {"type": "cookie", "cookie": REAL_COOKIE, "label": "账号 1 [Cookie]"}
+        session = self._fake_session(False)
+        cf = {"cf_clearance": "abc", "user_agent": "UA/1"}
+        with mock.patch.object(msc, "_new_session", return_value=session) as new_s, \
+                mock.patch.object(msc, "check_cookie_valid",
+                                  side_effect=FakeHTTPError(403)), \
+                quiet():
+            msc._try_signin_with_host(account, "a.com", {}, False, "", cf)
+        new_s.assert_called_once_with("", cf)
+
 
 class TestCookieCache(unittest.TestCase):
     def setUp(self):
@@ -892,6 +1032,7 @@ class TestNewSession(unittest.TestCase):
         self.assertFalse(s.trust_env)
         self.assertTrue(s.verify)
         self.assertFalse(s.cf_challenged)
+        self.assertEqual(s.cf_user_agent, "")
 
     def test_proxy_applied(self):
         s = msc._new_session("http://127.0.0.1:7890")

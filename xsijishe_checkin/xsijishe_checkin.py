@@ -154,7 +154,12 @@ def send_notify(title: str, content: str) -> bool:
 
 GUIDE_URL = "https://47447.net/"          # 发布页（返回 403 + Cloudflare 挑战，只能 Playwright 渲染）
 SCRIPT_DIR = Path(__file__).resolve().parent
-COOKIE_FILE = SCRIPT_DIR / "xsijishe_cookie.json"   # Cookie 缓存文件
+COOKIE_FILE = SCRIPT_DIR / "xsijishe_cookie.json"   # Discuz 登录 Cookie 缓存
+# Cloudflare 放行 Cookie（cf_clearance + 对应 UA）。站点 CF 安全级别提高后，需要用
+# 真实浏览器在「同一出口 IP」过一遍 Turnstile 人机验证，把 cf_clearance 与浏览器 UA
+# 存到这里，脚本随后用 curl_cffi 携带它们访问即可免挑战（cf_clearance 绑定出口 IP
+# 与 UA；出口 IP 变化或 Cookie 过期后需重新获取）
+CF_CLEARANCE_FILE = SCRIPT_DIR / "xsijishe_cf_cookie.json"
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -162,15 +167,57 @@ DEFAULT_UA = (
 )
 
 
-def _build_headers(extra: dict | None = None) -> dict:
+def _cf_client_hints(user_agent: str) -> dict:
+    """按放行 Cookie 的浏览器 UA 生成一致的 Sec-Ch-Ua 系列请求头。
+
+    curl_cffi 的 impersonate 默认带的是其内置 Chrome 版本的 Client Hints（如
+    macOS Chrome 150），只覆盖 User-Agent 会让 UA 与 CH 自相矛盾（Cloudflare 可据此
+    判 bot）。从 UA 解析主版本与平台同步覆盖；无法解析时返回空 dict 沿用默认值。
+    """
+    ua = user_agent or ""
+    m_chrome = re.search(r"Chrome/(\d+)", ua)
+    m_edge = re.search(r"Edg/(\d+)", ua)
+    if not m_chrome and not m_edge:
+        return {}
+    major = (m_edge or m_chrome).group(1)
+    if "Android" in ua:
+        platform, mobile = "Android", "?1"
+    elif "iPhone" in ua or "iPad" in ua or "iPod" in ua:
+        platform, mobile = "iOS", "?1"
+    elif "Windows" in ua:
+        platform, mobile = "Windows", "?0"
+    elif "Macintosh" in ua or "Mac OS X" in ua:
+        platform, mobile = "macOS", "?0"
+    elif "Linux" in ua:
+        platform, mobile = "Linux", "?0"
+    else:
+        platform, mobile = "", "?0"
+    brand = "Microsoft Edge" if m_edge else "Google Chrome"
+    headers = {
+        "sec-ch-ua": f'"Not;A=Brand";v="8", "Chromium";v="{major}", "{brand}";v="{major}"',
+        "sec-ch-ua-mobile": mobile,
+    }
+    if platform:
+        headers["sec-ch-ua-platform"] = f'"{platform}"'
+    return headers
+
+
+def _build_headers(session=None, extra: dict | None = None) -> dict:
     """构造请求头。
 
-    curl_cffi 后端下不覆盖 User-Agent：impersonate 会生成与 TLS 指纹一致的
-    UA / Sec-Ch-Ua，强行覆盖成另一套浏览器的 UA 会造成指纹不一致（Cloudflare
-    可据此判 bot）。requests 回退后端没有内置浏览器头，才补 DEFAULT_UA。
+    优先级：会话携带的 CF 放行 UA（必须与 cf_clearance 签发时的浏览器 UA 一致）
+    > requests 回退后端补 DEFAULT_UA > curl_cffi impersonate 自带的 UA。
+    curl_cffi 默认不覆盖 User-Agent：impersonate 会生成与 TLS 指纹一致的
+    UA / Sec-Ch-Ua，强行覆盖成另一套浏览器的 UA 会造成指纹不一致；只有携带
+    cf_clearance 时才按放行 Cookie 的绑定要求覆盖成对应的浏览器 UA，并同步覆盖
+    Sec-Ch-Ua 系列头保持一致。
     """
     headers = {}
-    if curl_requests is None:
+    cf_ua = getattr(session, "cf_user_agent", "") if session is not None else ""
+    if cf_ua:
+        headers["User-Agent"] = cf_ua
+        headers.update(_cf_client_hints(cf_ua))
+    elif curl_requests is None:
         headers["User-Agent"] = DEFAULT_UA
     if extra:
         headers.update(extra)
@@ -446,8 +493,12 @@ def get_hosts(debug: bool) -> tuple[list[str], str]:
 
 
 def _order_hosts(hosts: list[str], preferred: str | None) -> list[str]:
-    """把本次运行已确认可用的域名提到最前，避免每个账号都从头重试一遍。"""
-    if preferred and preferred in hosts:
+    """把本次运行已确认可用的域名提到最前，避免每个账号都从头重试一遍。
+
+    preferred 不在候选列表时也插到最前：CF 放行 Cookie 可能签发自新镜像域名，
+    静默丢弃会导致放行 Cookie 形同虚设。
+    """
+    if preferred:
         return [preferred] + [h for h in hosts if h != preferred]
     return list(hosts)
 
@@ -472,6 +523,35 @@ def _chmod_private(path: Path):
         os.chmod(path, 0o600)
     except Exception:
         pass
+
+
+def read_cf_clearance() -> dict:
+    """读取 Cloudflare 放行 Cookie 缓存（cf_clearance + 签发时的浏览器 UA + 域名）。
+
+    文件不存在或缺少关键字段时返回 {}。cf_clearance 绑定出口 IP 与签发时的浏览器
+    UA，因此必须把当时的 UA 一起保存并在请求时带上，否则 CF 仍会下发挑战页。
+    """
+    try:
+        if CF_CLEARANCE_FILE.exists():
+            with open(CF_CLEARANCE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                print("⚠️ Cloudflare 放行 Cookie 缓存格式异常（应为 JSON 对象），已忽略")
+                return {}
+            value = str(data.get("cf_clearance") or "").strip()
+            ua = str(data.get("user_agent") or "").strip()
+            if value and ua:
+                _chmod_private(CF_CLEARANCE_FILE)
+                return {
+                    "cf_clearance": value,
+                    "user_agent": ua,
+                    "host": str(data.get("host") or "").strip(),
+                    "update_time": str(data.get("update_time") or "").strip(),
+                }
+            print("⚠️ Cloudflare 放行 Cookie 缓存缺少 cf_clearance 或 user_agent，已忽略")
+    except Exception as e:
+        print(f"⚠️ 读取 Cloudflare 放行 Cookie 缓存异常: {e}")
+    return {}
 
 
 def write_cookie_cache(email: str, cookie_str: str):
@@ -517,22 +597,37 @@ def remove_cached_cookie(email: str):
         print(f"⚠️ 删除账号 Cookie 缓存异常: {e}")
 
 
+def _is_cf_cookie_name(name: str) -> bool:
+    """Cloudflare 自己下发的 Cookie（cf_clearance / cf_chl_* / __cf*）。
+
+    这类 Cookie 不能写进 Discuz 登录 Cookie 缓存，也不能从账号 Cookie 缓存恢复：
+    cf_clearance 由 xsijishe_cf_cookie.json 单独管理，旧缓存值若覆盖新值会导致
+    更新放行 Cookie 后仍然持续被挑战。
+    """
+    n = (name or "").strip().lower()
+    return n == "cf_clearance" or n.startswith("cf_chl_") or n.startswith("__cf")
+
+
 def apply_cookies(session: requests.Session, cookie_str: str) -> None:
-    """将 Cookie 字符串注入 session。"""
+    """将 Cookie 字符串注入 session（跳过 Cloudflare 自己下发的 Cookie）。"""
     for item in cookie_str.split(";"):
         item = item.strip()
         if "=" in item:
             key, value = item.split("=", 1)
-            session.cookies.set(key.strip(), value.strip())
+            key = key.strip()
+            if _is_cf_cookie_name(key):
+                continue
+            session.cookies.set(key, value.strip())
 
 
 def get_session_cookies_str(session: requests.Session) -> str:
-    """从 session 提取 Cookie 字符串用于缓存。
+    """从 session 提取 Cookie 字符串用于缓存（排除 Cloudflare 下发的 Cookie）。
 
     requests 的 RequestsCookieJar 与 curl_cffi 的 Cookies 都支持 items()；
     直接迭代 curl_cffi 的 Cookies 产出的是字符串而非 Cookie 对象。
     """
-    parts = [f"{name}={value}" for name, value in session.cookies.items()]
+    parts = [f"{name}={value}" for name, value in session.cookies.items()
+             if not _is_cf_cookie_name(name)]
     return "; ".join(parts)
 
 
@@ -551,7 +646,7 @@ def fetch_login_params(host: str, session: requests.Session, debug: bool) -> tup
         url = f"https://{host}{URL_LOGIN_PARAM}"
         resp = session.get(
             url,
-            headers=_build_headers(),
+            headers=_build_headers(session),
             timeout=15,
         )
         if _redirected_to_other_host(resp, host):
@@ -620,7 +715,7 @@ def fetch_captcha_image(host: str, seccodehash: str, session: requests.Session) 
         url = f"https://{host}{URL_SECCODE_IMG.format(update=update_id, seccodehash=seccodehash)}"
         resp = session.get(
             url,
-            headers=_build_headers({
+            headers=_build_headers(session, {
                 "Referer": f"https://{host}/member.php?mod=logging&action=login",
             }),
             timeout=15,
@@ -662,7 +757,7 @@ def verify_captcha(host: str, captcha: str, seccodehash: str, session: requests.
         url = f"https://{host}{URL_SECCODE_CHECK.format(seccodehash=seccodehash, captcha=captcha)}"
         resp = session.get(
             url,
-            headers=_build_headers({
+            headers=_build_headers(session, {
                 "Referer": f"https://{host}/member.php?mod=logging&action=login",
             }),
             timeout=15,
@@ -739,7 +834,7 @@ def do_login(
 
         resp = session.post(
             url,
-            headers=_build_headers({
+            headers=_build_headers(session, {
                 "Referer": f"https://{host}/home.php?mod=spacecp&ac=credit&showcredit=1",
                 "Content-Type": "application/x-www-form-urlencoded",
             }),
@@ -862,7 +957,7 @@ def check_cookie_valid(host: str, session: requests.Session) -> bool:
         url = f"https://{host}{URL_CHECK_COOKIE}"
         resp = session.get(
             url,
-            headers=_build_headers(),
+            headers=_build_headers(session),
             timeout=15,
         )
         if _redirected_to_other_host(resp, host):
@@ -895,7 +990,7 @@ def fetch_sign_hash(host: str, session: requests.Session, debug: bool) -> str | 
         url = f"https://{host}{URL_SIGN_PAGE}"
         resp = session.get(
             url,
-            headers=_build_headers({
+            headers=_build_headers(session, {
                 "X-Requested-With": "XMLHttpRequest",
             }),
             timeout=15,
@@ -971,7 +1066,7 @@ def do_signin(host: str, sign_hash: str, session: requests.Session, debug: bool)
         url = f"https://{host}{URL_SIGN_DO}"
         resp = session.post(
             url,
-            headers=_build_headers({
+            headers=_build_headers(session, {
                 "Referer": f"https://{host}{URL_SIGN_PAGE}",
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             }),
@@ -1032,7 +1127,7 @@ def fetch_sign_stats(host: str, session: requests.Session, debug: bool) -> str:
         url = f"https://{host}{URL_SIGN_PAGE}"
         resp = session.get(
             url,
-            headers=_build_headers({
+            headers=_build_headers(session, {
                 "X-Requested-With": "XMLHttpRequest",
             }),
             timeout=15,
@@ -1151,7 +1246,7 @@ def _result(success: bool, reason: str, message: str, label: str, host: str) -> 
             "label": label, "host": host}
 
 
-def _new_session(proxy: str = "") -> requests.Session:
+def _new_session(proxy: str = "", cf_clearance: dict | None = None) -> requests.Session:
     """构建会话：浏览器 TLS 指纹（curl_cffi）+ TLS 默认校验证书 + trust_env 关闭 +
     瞬时故障同域名重试。
 
@@ -1159,7 +1254,8 @@ def _new_session(proxy: str = "") -> requests.Session:
     标准 requests（OpenSSL 3.0）的指纹会被判定为 bot 并下发 JS 挑战页
     （cf-mitigated: challenge），重试无法通过；curl_cffi 指纹下 CF 通常只给普通
     cookie 门槛，同 session 重试即放行。站点提高安全级别时会改对所有非浏览器客户端
-    下发 Turnstile 人机验证（需更换出口 IP 或等待站点放宽），此会话会标记
+    下发 Turnstile 人机验证，此时可用真实浏览器在同一出口 IP 过验证后保存的
+    cf_clearance + UA（cf_clearance 参数）注入会话免挑战；未提供或失效时仍会标记
     cf_challenged 供上层给出明确失败原因。未安装 curl_cffi 时回退 requests。
 
     trust_env 关闭后 requests 不再静默读系统环境/注册表代理（Windows 上会击穿
@@ -1177,6 +1273,12 @@ def _new_session(proxy: str = "") -> requests.Session:
     session.verify = True
     if proxy:
         session.proxies.update({"http": proxy, "https": proxy})
+    cf_value = str((cf_clearance or {}).get("cf_clearance") or "").strip()
+    session.cf_user_agent = ""
+    if cf_value:
+        # cf_clearance 绑定出口 IP + 签发时的浏览器 UA：Cookie 与 UA 必须成对使用
+        session.cf_user_agent = str((cf_clearance or {}).get("user_agent") or "").strip()
+        session.cookies.set("cf_clearance", cf_value)
     _orig_request = session.request
     state = {"downgraded": False, "challenge_warned": False}
     # 标记本会话是否收到过 CF 挑战页：上层据此把失败原因从「网络不可用」改报为
@@ -1235,7 +1337,7 @@ def _host_level_result(session, label: str, host: str) -> dict | None:
         return _result(
             False, "cf_challenge",
             f"⚠️ [{host}] 站点 Cloudflare 人机验证拦截"
-            "（当前出口无法自动通过，请更换代理出口或稍后重试）",
+            "（当前出口无法自动通过：可更换代理出口、稍后重试，或重新获取放行 Cookie）",
             label, host)
     return None
 
@@ -1246,6 +1348,7 @@ def _try_signin_with_host(
     cookie_cache: dict,
     debug: bool,
     proxy: str,
+    cf_clearance: dict | None = None,
 ) -> dict | None:
     """
     在指定 host 上尝试完成签到。
@@ -1255,7 +1358,7 @@ def _try_signin_with_host(
     """
     label = account["label"]
 
-    session = _new_session(proxy)
+    session = _new_session(proxy, cf_clearance)
 
     # ---- 方式 A：Cookie 模式 ----
     if account["type"] == "cookie":
@@ -1424,6 +1527,7 @@ def run_one_account(
     debug: bool,
     proxy: str,
     run_state: dict | None = None,
+    cf_clearance: dict | None = None,
 ) -> dict:
     """
     对单个账号执行签到完整流程，支持多域名容错切换。
@@ -1458,7 +1562,8 @@ def run_one_account(
             if idx > 0:
                 print(f"   🔄 切换域名: {host}")
             try:
-                result = _try_signin_with_host(account, host, cookie_cache, debug, proxy)
+                result = _try_signin_with_host(account, host, cookie_cache, debug,
+                                               proxy, cf_clearance)
             except Exception as e:
                 # 非网络类的未知异常，也尝试换域名
                 print(f"   ⚠️ [{host}] 未知异常: {e}")
@@ -1569,8 +1674,15 @@ def main():
     if cookie_cache:
         print(f"📦 已加载 {len(cookie_cache)} 条 Cookie 缓存")
 
-    # 获取候选域名列表
+    # 加载 Cloudflare 放行 Cookie（真实浏览器签发，绑定出口 IP 与签发时的浏览器 UA）
+    cf_clearance = read_cf_clearance()
+    if cf_clearance:
+        print(f"📦 已加载 Cloudflare 放行 Cookie（签发域名: {cf_clearance['host'] or '未知'}，"
+              f"更新: {cf_clearance['update_time'] or '未知'}）")
+
+    # 获取候选域名列表；有放行 Cookie 时把它签发的域名排到最前
     hosts, host_source = get_hosts(DEBUG)
+    hosts = _order_hosts(hosts, cf_clearance.get("host"))
     print(f"\n▶ 本次签到域名: {hosts[0]}（共 {len(hosts)} 个候选，来源: {host_source}）\n")
 
     # 串行签到
@@ -1582,7 +1694,8 @@ def main():
     for i, acc in enumerate(accounts):
         t0 = time.time()
         try:
-            result = run_one_account(acc, hosts, cookie_cache, DEBUG, PROXY, run_state)
+            result = run_one_account(acc, hosts, cookie_cache, DEBUG, PROXY,
+                                     run_state, cf_clearance)
         except Exception:
             traceback.print_exc()
             result = _result(False, "script_error",
