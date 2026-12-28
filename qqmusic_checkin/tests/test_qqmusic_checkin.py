@@ -236,3 +236,28 @@ class CoinExchangeTaskTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotifyAndProxyHelpersTest(unittest.TestCase):
+    def test_notify_title_tiers(self):
+        self.assertEqual(mod.notify_title("QQ音乐签到", 2, 2), "✅ QQ音乐签到 全部成功（2/2）")
+        self.assertEqual(mod.notify_title("QQ音乐签到", 1, 2), "⚠️ QQ音乐签到 部分成功（1/2）")
+        self.assertEqual(mod.notify_title("QQ音乐签到", 0, 2), "❌ QQ音乐签到 全部失败（0/2）")
+
+    def test_resolve_proxy_priority(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(mod.resolve_proxy(), ("", "直连"))
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://p:1"}, clear=True):
+            self.assertEqual(mod.resolve_proxy(), ("http://p:1", "HTTPS_PROXY"))
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://p:1", "QQMUSIC_PROXY": "direct"}, clear=True):
+            self.assertEqual(mod.resolve_proxy(), ("", "QQMUSIC_PROXY=直连"))
+        with mock.patch.dict(os.environ, {"QQMUSIC_PROXY": "http://s:2"}, clear=True):
+            self.assertEqual(mod.resolve_proxy(), ("http://s:2", "QQMUSIC_PROXY"))
+
+    def test_notify_enabled(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(mod.notify_enabled())
+        with mock.patch.dict(os.environ, {"QQMUSIC_NOTIFY": "false"}, clear=True):
+            self.assertFalse(mod.notify_enabled())
+        with mock.patch.dict(os.environ, {"QQMUSIC_PUSH": "0"}, clear=True):
+            self.assertFalse(mod.notify_enabled())

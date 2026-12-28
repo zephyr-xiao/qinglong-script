@@ -24,8 +24,13 @@ task qqmusic_checkin/qqmusic_checkin.py
 | `QQMUSIC_DATA_DIR` | 否 | `/ql/data/qqmusic` | 续期缓存、日志、凭证文件目录（青龙持久卷） |
 | `QQMUSIC_MODULES` | 否 | - | 模块增量开关，如 `-vip_lottery,+coin_lottery_draw` |
 | `QQMUSIC_MOD_XXX` | 否 | - | 单模块开关，如 `QQMUSIC_MOD_COIN_LOTTERY_DRAW=1`（优先级最高） |
-| `QQMUSIC_PUSH` | 否 | `1` | `0` 关闭推送（只打日志） |
+| `QQMUSIC_NOTIFY` | 否 | `true` | 是否推送（复用青龙 `notify.py`）；旧变量 `QQMUSIC_PUSH=0` 仍兼容 |
+| `QQMUSIC_NOTIFY_ONLY_FAIL` | 否 | `false` | `true` 时全部成功不推送 |
 | `QQMUSIC_PUSH_ALWAYS` | 否 | `1` | `0` 表示全部无变化时不推送 |
+| `QQMUSIC_CHECK` | 否 | `false` | `true` 等价 `--check`（青龙「运行」按钮不转发命令行参数） |
+| `QQMUSIC_DEBUG` | 否 | `false` | `true` 等价 `--debug` |
+| `QQMUSIC_TIMEOUT` | 否 | `20` | 单次请求超时秒数 |
+| `QQMUSIC_PROXY` | 否 | 空 | HTTP/SOCKS 代理；填 `direct`/`none`/`off` 强制直连；未设置时沿用青龙全局 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` |
 | `QQMUSIC_RAIN_KEY` | 否 | `1joIuy` | 红包雨活动 key（腾讯换活动时覆盖） |
 | `QQMUSIC_FAN_BUDGET` | 否 | `300` | 乐迷任务自动上报的时间预算（秒） |
 | `QQMUSIC_FAN_ALBUM_ID` | 否 | - | 乐迷专辑收藏的专辑编号，或 `auto` 每次挑一张 |
@@ -85,7 +90,9 @@ python3 qqmusic_checkin.py --fresh              # 忽略本地缓存 key
 python3 qqmusic_checkin.py --quiet              # 只输出汇总
 ```
 
-通知复用青龙自带 `notify.py`（未配置时只写日志）。
+通知复用青龙自带 `notify.py`（失败重试 3 次，未配置时只写日志），标题按成败分三档（✅ 全部成功 / ⚠️ 部分成功 / ❌ 全部失败）。
+
+退出码：`0` 至少一个账号成功（含部分失败）/ `1` 全部失败或未配置 `QQMUSIC_CK`。凭证失效账号会在日志与推送里单独提醒。
 
 ## 本地调试
 

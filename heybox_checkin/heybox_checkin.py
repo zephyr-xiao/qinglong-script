@@ -23,6 +23,13 @@ cron: 15 9 * * *
   HEYBOX_CONFIG_FILE  HEYBOX_CONFIG 为空时读取的配置文件路径（默认
                       <脚本目录>/data/heybox_config.json）
   HEYBOX_REWARD_WAIT  可选，签到后等待奖励入账的秒数，默认 30
+  HEYBOX_TIMEOUT      可选，单次请求超时秒数，默认 20
+  HEYBOX_PROXY        可选，HTTP/SOCKS 代理；填 direct/none/off 强制直连
+                      （未设置时沿用青龙全局 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY）
+  HEYBOX_NOTIFY       可选，true/false 是否推送，默认 true
+  HEYBOX_NOTIFY_ONLY_FAIL  可选，true 时全部成功不推送，默认 false
+  HEYBOX_CHECK        可选，true 等价 --check（青龙「运行」按钮不转发参数）
+  HEYBOX_DIAGNOSE     可选，true 等价 --diagnose
 
 常用命令：
   python3 heybox_checkin.py                # 正常签到（已签到则只读，不重复提交）
@@ -49,13 +56,25 @@ import re
 import secrets
 import sys
 import time
-import urllib.parse
 import uuid
+
+# UTF-8 强制重配（解决 Windows GBK / 部分容器 locale 问题，Linux UTF-8 容器无副作用）
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 try:
     import requests
-except Exception:  # pragma: no cover - 青龙里一定有 requests
-    requests = None
+    try:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:
+        pass
+except ImportError:
+    print("❌ 缺少 requests 库，请在青龙面板「依赖管理」-「Python」中安装 requests")
+    sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -321,12 +340,83 @@ class HeyboxApiError(HeyboxError):
         super().__init__(reason)
 
 
+# ---------------------------------------------------------------------------
+# 环境变量 / 代理
+# ---------------------------------------------------------------------------
+
+GLOBAL_PROXY_KEYS = (
+    "HTTPS_PROXY", "https_proxy",
+    "HTTP_PROXY", "http_proxy",
+    "ALL_PROXY", "all_proxy",
+)
+DIRECT_PROXY_VALUES = ("direct", "none", "off", "0", "false", "-")
+
+
+def env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name) or default)
+    except Exception:
+        return default
+
+
+def resolve_proxy() -> tuple:
+    """代理优先级：HEYBOX_PROXY > 青龙全局代理 > 直连（与根 README 一致）。
+
+    返回 (代理地址, 来源说明)，地址为空表示直连。
+    """
+    specific = (os.getenv("HEYBOX_PROXY") or "").strip()
+    if specific:
+        if specific.lower() in DIRECT_PROXY_VALUES:
+            return "", "HEYBOX_PROXY=直连"
+        return specific, "HEYBOX_PROXY"
+    for key in GLOBAL_PROXY_KEYS:
+        value = (os.getenv(key) or "").strip()
+        if value:
+            return value, key
+    return "", "直连"
+
+
+def mask_proxy(proxy: str) -> str:
+    """隐藏代理地址里的账号密码。"""
+    if not proxy:
+        return ""
+    try:
+        scheme, rest = proxy.split("://", 1)
+        if "@" in rest:
+            _, host = rest.rsplit("@", 1)
+            return "%s://***@%s" % (scheme, host)
+    except ValueError:
+        pass
+    return proxy
+
+
+def build_session() -> tuple:
+    """建会话并关闭 trust_env，避免 requests 再次从环境变量读回代理。
+
+    返回 (session, 代理地址, 来源说明)。
+    """
+    proxy, source = resolve_proxy()
+    session = requests.Session()
+    session.trust_env = False
+    if proxy:
+        session.proxies.update({"http": proxy, "https": proxy})
+    return session, proxy, source
+
+
+DEFAULT_TIMEOUT = env_int("HEYBOX_TIMEOUT", 20)
+
+
 class HeyboxClient:
-    def __init__(self, config: dict, session=None, timeout: int = 20):
-        if requests is None:
-            raise HeyboxError("缺少 requests 库")
+    def __init__(self, config: dict, session=None, timeout: int = DEFAULT_TIMEOUT):
         self.config = config
-        self.session = session or requests.Session()
+        self.session = session or build_session()[0]
         self.timeout = timeout
 
     def _request(self, host: str, endpoint: str, query: dict, headers: dict, body=None):
@@ -890,31 +980,70 @@ def build_status_report(configs: list[dict]) -> dict:
     }
 
 
-def _notify(title: str, text: str):
-    """尽力调用青龙自带通知，没装就静默。"""
-    try:
-        from notify import send as ql_send  # type: ignore
-        ql_send(title, text)
-        return
-    except Exception:
-        pass
-    try:
-        from sendNotify import send as old_send  # type: ignore
-        old_send(title, text)
-    except Exception:
-        pass
+def _load_notify():
+    """按脚本目录 → 父目录 → 青龙默认目录逐个回退，子目录运行时也能找到 notify.py。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for directory in (here, os.path.dirname(here), "/ql/data/scripts", "/ql/scripts"):
+        if not os.path.isdir(directory):
+            continue
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+        for module_name in ("notify", "sendNotify"):
+            try:
+                module = __import__(module_name)
+                return module.send
+            except Exception:
+                continue
+    return None
+
+
+_qinglong_send = _load_notify()
+
+
+def send_notify(title: str, content: str) -> bool:
+    """通过青龙 notify.py 推送，带 3 次重试。返回是否成功。"""
+    if not _qinglong_send:
+        print("ℹ️ 未找到 notify.py（仅在青龙环境内可用），跳过推送")
+        return False
+    max_attempts, retry_delay = 3, 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            _qinglong_send(title, content)
+            print("📨 已通过 notify.py 推送")
+            return True
+        except Exception as e:
+            print(f"⚠️ 推送第 {attempt}/{max_attempts} 次失败: {e}")
+            if attempt < max_attempts:
+                print(f"   等待 {retry_delay} 秒后重试推送...")
+                time.sleep(retry_delay)
+            else:
+                print("⚠️ notify.py 推送最终失败")
+    return False
+
+
+def notify_title(script_name: str, success_count: int, total: int) -> str:
+    """三档通知标题：全部成功 / 部分成功 / 全部失败（与仓库其他脚本一致）。"""
+    if total == 0:
+        return f"⚠️ {script_name} 未执行（0/0）"
+    if success_count == total:
+        return f"✅ {script_name} 全部成功（{success_count}/{total}）"
+    if success_count == 0:
+        return f"❌ {script_name} 全部失败（0/{total}）"
+    return f"⚠️ {script_name} 部分成功（{success_count}/{total}）"
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="小黑盒每日签到（青龙单文件版）")
-    parser.add_argument("--check", action="store_true", help="只读查看签到状态，不提交")
-    parser.add_argument("--diagnose", action="store_true", help="只读诊断：签到状态、奖励字段、H 币流水")
+    parser.add_argument("--check", action="store_true", help="只读查看签到状态，不提交（也可用 HEYBOX_CHECK=true）")
+    parser.add_argument("--diagnose", action="store_true", help="只读诊断：签到状态、奖励字段、H 币流水（也可用 HEYBOX_DIAGNOSE=true）")
     parser.add_argument("--status-json", action="store_true", help="只读输出账号 CK 状态 JSON（供 ZeLink 状态页用）")
-    parser.add_argument("--reward-wait", type=int, default=int(os.environ.get("HEYBOX_REWARD_WAIT", "30")),
+    parser.add_argument("--reward-wait", type=int, default=env_int("HEYBOX_REWARD_WAIT", 30),
                         help="签到后等待奖励入账的秒数（默认 30）")
     parser.add_argument("--config", help="配置文件路径（也可用 HEYBOX_CONFIG）")
     parser.add_argument("--self-test", action="store_true", help="离线回归测试（不联网）")
     args = parser.parse_args(argv)
+    args.check = args.check or env_bool("HEYBOX_CHECK", False)
+    args.diagnose = args.diagnose or env_bool("HEYBOX_DIAGNOSE", False)
 
     if args.self_test:
         return _self_test_main()
@@ -932,6 +1061,9 @@ def main(argv=None) -> int:
     if args.status_json:
         print(json.dumps(build_status_report(configs), ensure_ascii=False, separators=(",", ":")))
         return 0
+
+    proxy, proxy_source = resolve_proxy()
+    print(f"🌐 网络: {mask_proxy(proxy) if proxy else '直连'}（{proxy_source}）")
     ok = 0
     lines = []
     for config in configs:
@@ -943,10 +1075,28 @@ def main(argv=None) -> int:
         except Exception as exc:
             print(f"【{_account_label(config)}】失败：{exc}")
             lines.append(f"{_account_label(config)}：失败 {str(exc)[:50]}")
-    print(f"共 {len(configs)} 个账号，成功 {ok} 个")
+
+    title = notify_title("小黑盒签到", ok, len(configs))
+    report_lines = [
+        f"# {title} - 执行报告",
+        "",
+        f"⏰ 执行时间: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}",
+        f"📊 总计 {len(configs)} 个账号，✅ 成功 {ok}，❌ 失败 {len(configs) - ok}",
+        "",
+    ]
+    report_lines.extend(f"- {line}" for line in lines)
+    report = "\n".join(report_lines).strip()
+    print("\n" + report)
+
     if not args.check and not args.diagnose:
-        _notify("小黑盒签到", "\n".join(lines))
-    return 0 if ok == len(configs) else 1
+        if not env_bool("HEYBOX_NOTIFY", True):
+            print("ℹ️ HEYBOX_NOTIFY=false，已禁用推送")
+        elif env_bool("HEYBOX_NOTIFY_ONLY_FAIL", False) and ok == len(configs):
+            print("ℹ️ HEYBOX_NOTIFY_ONLY_FAIL=true 且本次全部成功，跳过推送")
+        else:
+            send_notify(title, report)
+    # 退出码策略：全失败 exit(1)，部分失败/全成功 exit(0)（与仓库其他脚本一致）
+    return 0 if ok > 0 else 1
 
 
 # ---------------------------------------------------------------------------
@@ -970,9 +1120,9 @@ def _self_test_main() -> int:
 
         def test_native_signature_vector(self):
             got = sign_native("/task/sign_v4/get_sign_state/", "1700000000",
-                              "1234567818809927", "12", "1.3.398", nonce="x" * 32)
-            self.assertEqual(got["hkey"], "10AF7ADD")
-            self.assertEqual(got["_rnd"], "14:2EC81C3E")
+                              "1234567810000001", "12", "1.3.398", nonce="x" * 32)
+            self.assertEqual(got["hkey"], "FB197DB")
+            self.assertEqual(got["_rnd"], "14:64FFFA8F")
             self.assertEqual(got["_time"], "1700000000")
 
         def test_native_nonce_vectors(self):
@@ -987,14 +1137,14 @@ def _self_test_main() -> int:
             self.assertFalse(signed_today({"state": "no", "signed_date": 20808}, ms))
 
         def test_snapshot(self):
-            raw = {"user": {"userid": "18809927", "battery": "1025",
-                            "level_info": {"exp": "2410", "coin": "36708", "level": 17, "max_exp": 18000}},
+            raw = {"user": {"userid": "10000001", "battery": "88",
+                            "level_info": {"exp": "1234", "coin": "5678", "level": 10, "max_exp": 18000}},
                    "task_list": [{"title": "每日任务", "tasks": [
                        {"title": "签到", "state": "finish"},
                        {"title": "分享任意帖子到社交平台", "state": "finish", "report_extra": {"task_id": 1}}]}]}
-            got = task_snapshot(raw, "18809927")
-            self.assertEqual(got["exp"], 2410)
-            self.assertEqual(got["coin"], 36708)
+            got = task_snapshot(raw, "10000001")
+            self.assertEqual(got["exp"], 1234)
+            self.assertEqual(got["coin"], 5678)
             self.assertEqual(got["tasks"][0]["id"], "sign")
             self.assertEqual(got["tasks"][1]["id"], "1")
 
@@ -1051,6 +1201,22 @@ def _self_test_main() -> int:
             got = read_sign_history(C(), ms)
             self.assertEqual(got["status"], "ok")
             self.assertEqual(got["entries"][0]["value"], 110)
+
+        def test_notify_title(self):
+            self.assertEqual(notify_title("小黑盒签到", 2, 2), "✅ 小黑盒签到 全部成功（2/2）")
+            self.assertEqual(notify_title("小黑盒签到", 1, 2), "⚠️ 小黑盒签到 部分成功（1/2）")
+            self.assertEqual(notify_title("小黑盒签到", 0, 2), "❌ 小黑盒签到 全部失败（0/2）")
+
+        def test_resolve_proxy(self):
+            from unittest import mock
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(resolve_proxy(), ("", "直连"))
+            with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://p:1"}, clear=True):
+                self.assertEqual(resolve_proxy(), ("http://p:1", "HTTPS_PROXY"))
+            with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://p:1", "HEYBOX_PROXY": "direct"}, clear=True):
+                self.assertEqual(resolve_proxy(), ("", "HEYBOX_PROXY=直连"))
+            with mock.patch.dict(os.environ, {"HEYBOX_PROXY": "http://s:2"}, clear=True):
+                self.assertEqual(resolve_proxy(), ("http://s:2", "HEYBOX_PROXY"))
 
         def test_format_entries(self):
             self.assertEqual(format_entries([{"timestamp": "2026-12-21 09:15", "value": "110"}]),

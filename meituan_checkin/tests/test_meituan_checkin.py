@@ -260,13 +260,26 @@ class TestDailySections(unittest.TestCase):
             self.assertTrue(daily.run_coinhome_section(account))
         self.assertEqual(created[0].calls, [])
 
-    def test_coinhome_balance_failure_marks_section_failed(self):
+    def test_coinhome_balance_failure_is_warning(self):
         class BalanceFailClient(FakeCoinHomeClient):
             def balance(self):
                 return None
 
         account = common.Account("主号", "tok", "10086", "", "")
         with mock.patch.object(daily, "CoinHomeClient", BalanceFailClient), \
+                mock.patch.object(daily, "CHECK_MODE", False):
+            self.assertTrue(daily.run_coinhome_section(account))
+
+    def test_coinhome_task_error_marks_section_failed(self):
+        class TaskFailClient(FakeCoinHomeClient):
+            def do_task(self, task_id):
+                return {"code": 500, "msg": "fail"}
+
+            def claim_task(self, task_id):
+                return {"code": 500, "msg": "fail"}
+
+        account = common.Account("主号", "tok", "10086", "", "")
+        with mock.patch.object(daily, "CoinHomeClient", TaskFailClient), \
                 mock.patch.object(daily, "CHECK_MODE", False):
             self.assertFalse(daily.run_coinhome_section(account))
 
@@ -337,7 +350,7 @@ class TestCheckModeAndMain(unittest.TestCase):
         sent = []
         with mock.patch.object(daily, "load_accounts", lambda: []), \
                 mock.patch.object(daily, "send_notify", lambda title, content: sent.append(title)):
-            self.assertEqual(daily.main(), 2)
+            self.assertEqual(daily.main(), 1)
         self.assertTrue(sent and "配置错误" in sent[0])
 
     def test_daily_main_without_accounts_respects_notify_switches(self):
@@ -350,7 +363,7 @@ class TestCheckModeAndMain(unittest.TestCase):
                         mock.patch.object(daily, "send_notify",
                                           lambda title, content: sent.append(title)), \
                         mock.patch.dict(os.environ, env, clear=True):
-                    self.assertEqual(daily.main(), 2)
+                    self.assertEqual(daily.main(), 1)
                 self.assertEqual(bool(sent), expect_push)
                 if sent:
                     self.assertIn("配置错误", sent[0])
@@ -373,6 +386,19 @@ class TestCheckModeAndMain(unittest.TestCase):
                 mock.patch.object(daily.time, "sleep", lambda *_: None):
             self.assertEqual(daily.main(), 1)
         self.assertIn("全部失败", sent[0])
+
+    def test_daily_main_partial_failure_exits_zero(self):
+        accounts = [common.Account("主号", "tok1", "10086", "", ""),
+                    common.Account("小号", "tok2", "10087", "", "")]
+        sent = []
+        with mock.patch.object(daily, "load_accounts", lambda: accounts), \
+                mock.patch.object(daily, "run_account", side_effect=[True, False]), \
+                mock.patch.object(daily, "should_send_notify", lambda fail: True), \
+                mock.patch.object(daily, "send_notify", lambda t, c: sent.append(t)), \
+                mock.patch.object(daily.time, "sleep", lambda *_: None), \
+                mock.patch.object(daily.random, "shuffle", lambda *_: None):
+            self.assertEqual(daily.main(), 0)
+        self.assertIn("部分成功", sent[0])
 
 
 class TestEdgeCases(unittest.TestCase):

@@ -15,7 +15,7 @@ task meituan_checkin/meituan_daily.py
 
 定时默认 `40 8 * * *`（脚本 docstring 已自带，可自行调整，一天跑一次即可）。
 
-退出码：`0` 全部成功 / `1` 有账号失败 / `2` 未配置账号。
+退出码：`0` 至少一个账号成功（含部分失败）/ `1` 全部失败或未配置账号。
 
 ## 环境变量
 
@@ -100,10 +100,11 @@ WHERE host_key='.meituan.com' AND name IN ('token','userId','uuid');
 
 ## 常见问题
 
-- **提示「未配置账号」** → 没填 `MT_ACCOUNTS` 也没填 `MT_TOKEN` + `MT_USER_ID`，退出码 2。
+- **提示「未配置账号」** → 没填 `MT_ACCOUNTS` 也没填 `MT_TOKEN` + `MT_USER_ID`，退出码 1。
 - **提示「登录态失效（HTTP 401）/ 请重新登录」** → token 过期，重新抓包更新。
 - **想看今天状态但不做操作** → 设 `MT_CHECK=true`（或跑 `python meituan_daily.py --check`），只读模式只查询，不签到、不领取。
 - **风控 / 接口变更** → 日志会按 HTTP 状态码和业务 code 给出具体原因；换设备抓包时把指纹环境变量整套改掉。
+- **余额查不到但任务正常** → 余额属于观测数据，读失败只记警告，不影响账号成败判定。
 - **手动停任务** → 青龙停任务（SIGTERM/SIGINT）时会等当前板块跑完再退出。
 - 通知复用青龙 `notify.py`，不用在脚本里单独配推送。
 

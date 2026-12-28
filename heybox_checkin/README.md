@@ -19,6 +19,12 @@ task heybox_checkin/heybox_checkin.py
 | `HEYBOX_CONFIG` | 二选一 | - | 整份配置 JSON 字符串，或该 JSON 文件的路径 |
 | `HEYBOX_CONFIG_FILE` | 二选一 | `<脚本目录>/data/heybox_config.json` | `HEYBOX_CONFIG` 为空时读取的配置文件路径 |
 | `HEYBOX_REWARD_WAIT` | 否 | `30` | 签到后等待奖励入账的秒数 |
+| `HEYBOX_TIMEOUT` | 否 | `20` | 单次请求超时秒数 |
+| `HEYBOX_PROXY` | 否 | 空 | HTTP/SOCKS 代理；填 `direct`/`none`/`off` 强制直连；未设置时沿用青龙全局 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` |
+| `HEYBOX_NOTIFY` | 否 | `true` | 是否推送（复用青龙 `notify.py`） |
+| `HEYBOX_NOTIFY_ONLY_FAIL` | 否 | `false` | `true` 时全部成功不推送 |
+| `HEYBOX_CHECK` | 否 | `false` | `true` 等价 `--check`（青龙「运行」按钮不转发命令行参数） |
+| `HEYBOX_DIAGNOSE` | 否 | `false` | `true` 等价 `--diagnose` |
 
 ## 配置格式
 
@@ -55,7 +61,9 @@ python3 heybox_checkin.py --self-test    # 离线回归测试（不联网）
 python3 heybox_checkin.py --status-json  # 只读输出 CK 状态 JSON（状态页用）
 ```
 
-退出码：0 成功，1 失败，2 签到成功但奖励未到账（疑似风控）。
+退出码：`0` 至少一个账号成功（含部分失败）/ `1` 全部失败（含签到成功但奖励未到账，疑似风控）。失败详情看日志与推送。
+
+通知标题按成败分三档（✅ 全部成功 / ⚠️ 部分成功 / ❌ 全部失败），推送带 3 次重试。
 
 ## 依赖安装
 

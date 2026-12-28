@@ -30,7 +30,14 @@ cron: 5 8 * * *
   QQMUSIC_MODULES     选填。增量开关，如 `-vip_lottery,+coin_lottery_draw`
   QQMUSIC_MOD_XXX     选填。单模块开关键，如 QQMUSIC_MOD_COIN_LOTTERY_DRAW=1
   QQMUSIC_DATA_DIR    选填。缓存目录，默认 /ql/data/qqmusic（青龙持久卷）
-  QQMUSIC_PUSH        选填。0 关闭推送
+  QQMUSIC_PUSH        选填。0 关闭推送（兼容旧写法）
+  QQMUSIC_NOTIFY      选填。true/false 是否推送，默认 true
+  QQMUSIC_NOTIFY_ONLY_FAIL  选填。true 时全部成功不推送，默认 false
+  QQMUSIC_CHECK       选填。true 等价 --check（青龙「运行」按钮不转发参数）
+  QQMUSIC_DEBUG       选填。true 等价 --debug
+  QQMUSIC_TIMEOUT     选填。单次请求超时秒数，默认 20
+  QQMUSIC_PROXY       选填。HTTP/SOCKS 代理；填 direct/none/off 强制直连
+                      （未设置时沿用青龙全局 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY）
   QQMUSIC_RAIN_KEY    选填。红包雨活动 key，默认 1joIuy
   QQMUSIC_EXCHANGE_MAX_COST  选填。金币兑换任务自动兑换时单件商品金币上限，默认 50
   QQMUSIC_ADB / QQMUSIC_SERIAL / QQMUSIC_MUMU_DIR / QQMUSIC_CK_FILE
@@ -46,14 +53,31 @@ cron: 5 8 * * *
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import random
 import re
+import subprocess
 import sys
 import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from base64 import b64encode
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from hashlib import sha1
 from pathlib import Path
+
+# UTF-8 强制重配（解决 Windows GBK / 部分容器 locale 问题，Linux UTF-8 容器无副作用）
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 # --------------------------------------------------------------------------
 # 常量
@@ -482,6 +506,53 @@ def sleep(seconds: float) -> None:
         time.sleep(seconds)
 
 
+GLOBAL_PROXY_KEYS = (
+    "HTTPS_PROXY", "https_proxy",
+    "HTTP_PROXY", "http_proxy",
+    "ALL_PROXY", "all_proxy",
+)
+DIRECT_PROXY_VALUES = ("direct", "none", "off", "0", "false", "-")
+
+
+def resolve_proxy() -> tuple:
+    """代理优先级：QQMUSIC_PROXY > 青龙全局代理 > 直连（与根 README 一致）。
+
+    返回 (代理地址, 来源说明)，地址为空表示直连。
+    """
+    specific = (os.environ.get("QQMUSIC_PROXY") or "").strip()
+    if specific:
+        if specific.lower() in DIRECT_PROXY_VALUES:
+            return "", "QQMUSIC_PROXY=直连"
+        return specific, "QQMUSIC_PROXY"
+    for key in GLOBAL_PROXY_KEYS:
+        value = (os.environ.get(key) or "").strip()
+        if value:
+            return value, key
+    return "", "直连"
+
+
+def mask_proxy(proxy: str) -> str:
+    """隐藏代理地址里的账号密码。"""
+    if not proxy:
+        return ""
+    try:
+        scheme, rest = proxy.split("://", 1)
+        if "@" in rest:
+            _, host = rest.rsplit("@", 1)
+            return "%s://***@%s" % (scheme, host)
+    except ValueError:
+        pass
+    return proxy
+
+
+def proxy_handler():
+    """按解析结果构造 ProxyHandler；显式传空字典避免 urllib 自己读环境变量。"""
+    proxy, _ = resolve_proxy()
+    if proxy:
+        return urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    return urllib.request.ProxyHandler({})
+
+
 # ==========================================================================
 #  合并自 qm_client.py
 # ==========================================================================
@@ -511,16 +582,6 @@ def sleep(seconds: float) -> None:
 """
 
 
-import json
-import os
-import re
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from base64 import b64encode
-from hashlib import sha1
-from pathlib import Path
 
 
 
@@ -676,7 +737,8 @@ class QMClient:
         for attempt in range(self.retry + 1):
             try:
                 req = urllib.request.Request(url, data=data, headers=headers)
-                with urllib.request.urlopen(req, timeout=20) as resp:
+                opener = urllib.request.build_opener(proxy_handler())
+                with opener.open(req, timeout=env_int("QQMUSIC_TIMEOUT", 20)) as resp:
                     raw = resp.read().decode("utf-8", "replace")
                 self.log.raw("RAW/" + tag, raw)
                 return raw
@@ -841,7 +903,6 @@ class QMClient:
         """
         if channel == "mina":
             comm = self._mina_comm()
-            url = API_MINA
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
@@ -1078,8 +1139,6 @@ def _find_nick(data) -> str:
 """
 
 
-import re
-import time
 
 
 # 会员福利站（h5 签名通道）
@@ -1646,12 +1705,10 @@ class Tasks:
         data = _data(self.c.signed(MOD_STAR, "ListStarWishTask",
                                    {"source": "renewalplay_station"}))
         season = data.get("seasonID") or data.get("seasonId")
-        tasks = [t for t in (data.get("tasks") or []) if isinstance(t, dict)]
         # seasonID=0 / 任务列表里没有 502 条目，都不等于「没有券池」。
         # ref 版实测同一账号同一天能查到 8 张可领券，所以这里不再提前退出，
         # 直接去查券池（与 ref 版 module_coupon 口径一致）。
         self.season = season or DEFAULT_SEASON
-        coupon_tasks = [t for t in tasks if int(t.get("taskType") or 0) == COUPON_TASK_TYPE]
 
         info = _data(self.c.signed(MOD_COUPON, "QueryVipRenewCouponInfo", {}))
         coupons = [c for c in (info.get("couponInfos") or info.get("couponList")
@@ -2044,10 +2101,10 @@ class Tasks:
         while stack:
             node = stack.pop()
             if isinstance(node, dict):
-                for field in ("awardValue", "RewardGold", "rewardGold", "coinNum", "coin"):
-                    if field in node:
+                for key in ("awardValue", "RewardGold", "rewardGold", "coinNum", "coin"):
+                    if key in node:
                         try:
-                            value = int(node[field])
+                            value = int(node[key])
                         except (TypeError, ValueError):
                             continue
                         if value > 0:
@@ -2321,10 +2378,6 @@ class Tasks:
 领取走 ActTaskNewSvr/AwardTaskPrize，成功判 req_0.data.retCode == 0。
 """
 
-import json
-import os
-import random
-import time
 
 
 APP_COIN_COMM = {"ct": 11, "cv": 21000508, "mesh_devops": "DevopsCoinCenter3"}
@@ -3586,8 +3639,12 @@ class AppTasks(object):
 #   QQMUSIC_MODULES   选填。增量开关，如 `-vip_lottery,+coin_lottery_draw`。
 #   QQMUSIC_MOD_XXX   选填。单模块开关键，如 QQMUSIC_MOD_COIN_LOTTERY_DRAW=1。
 #   QQMUSIC_DATA_DIR  选填。续期缓存目录，默认 /ql/data/qqmusic（青龙持久卷）。
-#   QQMUSIC_PUSH      选填。0 关闭推送，只打日志。
+#   QQMUSIC_PUSH      选填。0 关闭推送，只打日志（兼容旧写法）。
+#   QQMUSIC_NOTIFY    选填。true/false 是否推送，默认 true。
+#   QQMUSIC_NOTIFY_ONLY_FAIL 选填。true 时全部成功不推送，默认 false。
 #   QQMUSIC_PUSH_ALWAYS 选填。0 表示「全都没变化就不推送」，默认 1 每天推一条。
+#   QQMUSIC_CHECK / QQMUSIC_DEBUG 选填。等价 --check / --debug。
+#   QQMUSIC_TIMEOUT / QQMUSIC_PROXY 选填。请求超时（默认 20s）与代理（未设置时沿用全局代理）。
 #
 # 用法
 #   python3 QQ音乐签到.py            # 正常跑（签到 + 做任务 + 推送）
@@ -3600,12 +3657,6 @@ class AppTasks(object):
 # 纯 HTTP、纯标准库、单文件；不需要抓包、不需要模拟器。
 # 凭证续期失败时，用 login 子命令扫码重新登录即可。
 
-
-import argparse
-import os
-import sys
-import traceback
-from pathlib import Path
 
 
 
@@ -3750,8 +3801,7 @@ def run_account(account, modules, args, log) -> dict:
 def build_summary(states, args, modules) -> tuple:
     ok_cnt = len([s for s in states if s["ok"]])
     fail_cnt = len(states) - ok_cnt
-    head = "【QQ音乐{}】{} 个账号 · 成功 {} / 失败 {}".format(
-        "体检" if args.check else "签到", len(states), ok_cnt, fail_cnt)
+    head = notify_title("QQ音乐体检" if args.check else "QQ音乐签到", ok_cnt, len(states))
     warn_total = sum(s.get("warnings", 0) for s in states)
     if warn_total:
         head += " · 警告 {}".format(warn_total)
@@ -3774,33 +3824,59 @@ def build_summary(states, args, modules) -> tuple:
     return "\n".join(body), changed, fail_cnt
 
 
+def notify_enabled() -> bool:
+    """QQMUSIC_NOTIFY（默认 true）与旧 QQMUSIC_PUSH=0 任一关闭即不推送。"""
+    if not env_bool("QQMUSIC_NOTIFY", True):
+        return False
+    return str(os.environ.get("QQMUSIC_PUSH", "1")).strip() != "0"
+
+
+def notify_title(script_name: str, success_count: int, total: int) -> str:
+    """三档通知标题：全部成功 / 部分成功 / 全部失败（与仓库其他脚本一致）。"""
+    if total == 0:
+        return "⚠️ %s 未执行（0/0）" % script_name
+    if success_count == total:
+        return "✅ %s 全部成功（%d/%d）" % (script_name, success_count, total)
+    if success_count == 0:
+        return "❌ %s 全部失败（0/%d）" % (script_name, total)
+    return "⚠️ %s 部分成功（%d/%d）" % (script_name, success_count, total)
+
+
+def _resolve_push_send():
+    """按脚本目录 → 父目录 → 青龙默认目录回退查找 notify.py / sendNotify.py。"""
+    here = Path(__file__).resolve().parent
+    for directory in (str(here), str(here.parent), "/ql/data/scripts", "/ql/scripts"):
+        if not os.path.isdir(directory):
+            continue
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+        for module_name in ("notify", "sendNotify"):
+            try:
+                module = __import__(module_name)
+                return module.send, module_name
+            except Exception:                       # noqa: BLE001
+                continue
+    return None, ""
+
+
 def push(title: str, content: str, log) -> None:
-    """推送分层：青龙自带 notify → 老 sendNotify → 仓库 notification → 只打日志。"""
-    try:
-        from notify import send as ql_send          # 青龙自带，最优先
-    except Exception:                               # noqa: BLE001
-        ql_send = None
-    if ql_send:
+    """推送分层：青龙自带 notify → 老 sendNotify，失败重试 3 次，找不到就只写日志。"""
+    send, module_name = _resolve_push_send()
+    if not send:
+        log("推送", "未配置推送通道，结果只写日志")
+        return
+    for attempt in range(1, 4):
         try:
-            ql_send(title, content)
-            log("推送", "已通过青龙 notify 发送")
+            send(title, content)
+            log("推送", "已通过青龙 {} 发送".format(module_name))
             return
         except Exception as exc:                    # noqa: BLE001
-            log("推送", "青龙 notify 失败：{}".format(str(exc)[:80]))
-
-    try:
-        from sendNotify import send as old_send     # 老版青龙
-    except Exception:                               # noqa: BLE001
-        old_send = None
-    if old_send:
-        try:
-            old_send(title, content)
-            log("推送", "已通过 sendNotify 发送")
-            return
-        except Exception as exc:                    # noqa: BLE001
-            log("推送", "sendNotify 失败：{}".format(str(exc)[:80]))
-
-    log("推送", "未配置推送通道，结果只写日志")
+            if attempt < 3:
+                log("推送", "{} 第 {}/3 次失败：{}，3s 后重试".format(
+                    module_name, attempt, str(exc)[:80]))
+                sleep(3)
+            else:
+                log("推送", "{} 推送最终失败：{}".format(module_name, str(exc)[:80]))
 
 
 # --------------------------------------------------------------------------
@@ -3809,31 +3885,28 @@ def push(title: str, content: str, log) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="QQ音乐每日签到 + 做任务")
-    parser.add_argument("--check", action="store_true", help="只读体检，不签到不领取不推送")
-    parser.add_argument("--debug", action="store_true", help="打印脱敏后的接口回包")
+    parser.add_argument("--check", action="store_true", help="只读体检，不签到不领取不推送（也可用 QQMUSIC_CHECK=true）")
+    parser.add_argument("--debug", action="store_true", help="打印脱敏后的接口回包（也可用 QQMUSIC_DEBUG=true）")
     parser.add_argument("--quiet", action="store_true", help="只输出汇总，不打明细")
     parser.add_argument("--fresh", action="store_true", help="忽略本地缓存 key")
     parser.add_argument("--only", default="", help="只跑指定模块，逗号分隔")
     parser.add_argument("--no-push", action="store_true", help="本次不推送")
     args = parser.parse_args(argv)
-
-    for stream in (sys.stdout, sys.stderr):          # Windows 本地跑别乱码；青龙里 utf-8 本来就是对的
-        try:
-            stream.reconfigure(encoding="utf-8")
-        except Exception:                            # noqa: BLE001
-            pass
+    args.check = args.check or env_bool("QQMUSIC_CHECK")
+    args.debug = args.debug or env_bool("QQMUSIC_DEBUG")
 
     log = Logger(data_dir() / "run.log", debug=args.debug)
     stamp = now_cn().strftime("%Y-%m-%d %H:%M:%S")
     log("启动", "{} · 模式：{}{}".format(stamp, "只读体检" if args.check else "签到",
                                         " · DEBUG" if args.debug else ""))
+    proxy, proxy_source = resolve_proxy()
+    log("网络", "{}（{}）".format(mask_proxy(proxy) if proxy else "直连", proxy_source))
 
     accounts = load_accounts(log)
     if not accounts:
         msg = "未配置 QQMUSIC_CK（格式 `uin#qm_keyst`，多账号换行）"
         log("配置", msg)
-        if not args.check and not args.no_push and \
-                str(os.environ.get("QQMUSIC_PUSH", "1")).strip() != "0":
+        if not args.check and not args.no_push and notify_enabled():
             push("【QQ音乐】未配置凭证", msg + "\n\n" + stamp, log)
         return 1
     log("配置", "读到 {} 个账号：{}".format(
@@ -3882,19 +3955,22 @@ def main(argv=None) -> int:
     else:
         print(summary.splitlines()[0])
 
-    # QQMUSIC_PUSH=0 或 --no-push：只打日志不推送
-    push_off = args.no_push or str(os.environ.get("QQMUSIC_PUSH", "1")).strip() == "0"
+    # QQMUSIC_NOTIFY=false / QQMUSIC_PUSH=0 / --no-push：只打日志不推送
+    push_off = args.no_push or not notify_enabled()
+    only_fail = env_bool("QQMUSIC_NOTIFY_ONLY_FAIL", False)
     push_always = (not args.check) and (not push_off)
-    if push_always and (changed or fail_cnt or
-                        str(os.environ.get("QQMUSIC_PUSH_ALWAYS", "1")).strip() != "0"):
-        push("【QQ音乐】{} · {}/{} 成功".format(
-            "体检" if args.check else "签到", len(states) - fail_cnt, len(states)), summary, log)
+    if push_always and only_fail and fail_cnt == 0:
+        log("推送", "QQMUSIC_NOTIFY_ONLY_FAIL=true 且本次全部成功，跳过推送")
+    elif push_always and (changed or fail_cnt or
+                          str(os.environ.get("QQMUSIC_PUSH_ALWAYS", "1")).strip() != "0"):
+        push(notify_title("QQ音乐体检" if args.check else "QQ音乐签到",
+                          len(states) - fail_cnt, len(states)), summary, log)
 
     expired = [s["name"] for s in states if s.get("expired")]
     if expired:
         log("提醒", "以下账号凭证失效，需要重新抓 qm_keyst：{}".format("、".join(expired)))
-        return 2
-    return 0 if fail_cnt == 0 else 1
+    # 退出码策略：全失败 exit(1)，部分失败/全成功 exit(0)（与仓库其他脚本一致）
+    return 1 if fail_cnt == len(states) else 0
 
 
 # --------------------------------------------------------------------------
@@ -4036,7 +4112,8 @@ def login_cmd(argv=None) -> int:
     ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
     cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), KeepRedirect())
+    opener = urllib.request.build_opener(
+        proxy_handler(), urllib.request.HTTPCookieProcessor(cj), KeepRedirect())
 
     def get(url, referer="https://y.qq.com/"):
         req = urllib.request.Request(url, headers={
@@ -4094,7 +4171,7 @@ def login_cmd(argv=None) -> int:
         if not m:
             time.sleep(2)
             continue
-        code, url, msg = m.group(1), m.group(2), m.group(3)
+        code, url, _msg = m.group(1), m.group(2), m.group(3)
         if code == "0":
             redirect = url
             break
@@ -4133,11 +4210,6 @@ def login_cmd(argv=None) -> int:
 
 
 # 可选的真机/模拟器设备操作子命令（device / device-daily），主签到不需要。
-import subprocess
-import sys
-import time
-import xml.etree.ElementTree as ET
-
 # adb 命令默认从 PATH 解析；设备序列号必填（如 127.0.0.1:16384 或 adb devices 里的序列号）
 ADB = os.environ.get("QQMUSIC_ADB") or "adb"
 SERIAL = (os.environ.get("QQMUSIC_SERIAL") or "").strip()

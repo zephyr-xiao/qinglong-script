@@ -27,7 +27,7 @@ cron: 40 8 * * *
 
 依赖: requests
 
-退出码：0 全部成功 / 1 有账号失败 / 2 未配置账号
+退出码：0 至少一个账号成功（含部分失败）/ 1 全部失败或未配置账号
 
 作者: zephyr_xiao（基于 Wzhuaboy 脚本适配）
 """
@@ -188,8 +188,8 @@ def run_coinhome_section(account: Account) -> bool:
         log_warn("loginMgc 未返回 acToken（账号可能已在登录态），继续尝试")
     balance_before = client.balance()
     if balance_before is None:
-        log_warn("  币中心登录或余额查询失败（token 可能已失效）")
-        section_ok = False
+        # 余额属于观测数据：读失败只记警告，不参与成败判定（铁律 #17）
+        log_warn("  币中心登录或余额查询失败（观测数据，不影响本次判定）")
     else:
         account.summary["币中心(前)"] = balance_before
 
@@ -219,6 +219,7 @@ def run_coinhome_section(account: Account) -> bool:
             log_info("  任务 %s 今日已达上限" % task_id)
         else:
             log_warn("  任务 %s 返回 code=%s %s" % (task_id, code, str(result.get("msg"))[:40]))
+            section_ok = False
         time.sleep(random.uniform(1.0, 2.0))
 
     try:
@@ -401,7 +402,7 @@ def main() -> int:
         # 配置错误按「失败」走推送开关，和汇总通知保持一致：关掉推送时不发，只在失败才推送时照发
         if should_send_notify(1):
             send_notify("❌ 美团签到 配置错误", message)
-        return 2
+        return 1
     random.shuffle(accounts)
     results = []
     for index, account in enumerate(accounts):
@@ -415,6 +416,8 @@ def main() -> int:
         proxy = resolve_proxy(account.proxy)
         if proxy:
             log_info("🌐 账号 %s 使用代理: %s" % (account.name, mask_proxy(proxy)))
+        else:
+            log_info("🌐 账号 %s 网络: 直连（未配置代理）" % account.name)
         ok_flag = run_account(account)
         results.append({"name": account.name, "ok": ok_flag, "summary": dict(account.summary)})
         if index < len(accounts) - 1 and not stop_requested():
@@ -434,7 +437,8 @@ def main() -> int:
     log_info("==== 完成 - 成功 %d/%d ====" % (success_count, len(results)))
     if should_send_notify(fail_count):
         send_notify(notify_title("美团签到", success_count, len(results)), report)
-    return 1 if fail_count > 0 else 0
+    # 退出码策略：全失败 exit(1)，部分失败/全成功 exit(0)（与仓库其他脚本一致）
+    return 0 if success_count > 0 else 1
 
 
 if __name__ == "__main__":

@@ -191,18 +191,23 @@ def build_session(proxy: str = "") -> requests.Session:
 
 # ============================ 青龙 notify.py 兼容 ============================
 
-_qinglong_send = None
-try:
-    from notify import send as _qinglong_send  # type: ignore
-except Exception:
-    # 青龙容器内 notify.py 在 /ql/data/scripts/，任务运行时 cwd 不一定在该目录
-    _scripts_dir = "/ql/data/scripts"
-    if os.path.isdir(_scripts_dir) and _scripts_dir not in sys.path:
-        sys.path.insert(0, _scripts_dir)
+def _load_notify():
+    """按脚本目录 → 父目录 → 青龙默认目录逐个回退，子目录运行时也能找到 notify.py。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for directory in (here, os.path.dirname(here), "/ql/data/scripts", "/ql/scripts"):
+        if not os.path.isdir(directory):
+            continue
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
         try:
-            from notify import send as _qinglong_send  # type: ignore
+            from notify import send as _send  # type: ignore
+            return _send
         except Exception:
-            _qinglong_send = None
+            continue
+    return None
+
+
+_qinglong_send = _load_notify()
 
 
 def send_notify(title: str, content: str) -> bool:
