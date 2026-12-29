@@ -122,8 +122,11 @@ DAILY_TASK_PAGES = (
 
 CODE_OK = 0
 CODE_ALREADY_SIGNED = 14822150       # 福利站签到：今日已签
+CODE_VIP_SIGN_INELIGIBLE = 14822158  # 福利站签到：非会员/不符合参与条件
+CODE_VIP_LOTTERY_INELIGIBLE = 14816513  # 臻享抽奖：非超级会员/无抽奖资格
 CODE_COUPON_CLAIMED = 14816772       # 星愿礼券：今日已领
 CODE_COIN_TASK_CLAIMED = 100004      # 金币中心：奖励已领过（重复领时的正常回包）
+CODE_NEED_VERIFY = 109999            # 领奖需在 App 内完成安全验证（腾讯验证码）
 CODE_LOGIN_EXPIRED = 2000            # 登录态失效
 CODE_AUTH_INVALID = 1000             # 凭证本身不合法（内核鉴权失败，非业务错误）
 CODE_FAN_SINGER_NOT_FOLLOWED = 44005  # 勋章页面业务码：当前未关注歌手
@@ -810,7 +813,8 @@ class QMClient:
             raise LoginExpired("凭证无效（code {}）：qm_keyst 不是有效的登录态".format(
                 CODE_AUTH_INVALID), CODE_AUTH_INVALID)
         if outer not in (0, None) or inner not in (0, None):
-            raise QMError("{} 鉴权失败（outer={} inner={}）".format(tag, outer, inner),
+            # 非 0 业务码不一定是登录问题（如会员资格、验证码），不要统一说成鉴权失败
+            raise QMError("{} 返回业务码（outer={} inner={}）".format(tag, outer, inner),
                           inner or outer, payload)
         return node
 
@@ -1207,6 +1211,12 @@ def _ok(node: dict) -> bool:
 
 def _ret(data: dict):
     return data.get("retCode", data.get("Ret"))
+
+
+def _is_need_verify(exc) -> bool:
+    """异常是否为「需在 App 内完成安全验证」（腾讯验证码业务码 109999）。"""
+    code = str(getattr(exc, "code", "") or "")
+    return code == str(CODE_NEED_VERIFY) or str(CODE_NEED_VERIFY) in str(exc)
 
 
 def _dig_int(data, keys, default=0) -> int:
@@ -1677,7 +1687,20 @@ class Tasks:
             return Result("vip_sign", name, True, "今日未签" + tail, skipped=True,
                           extra={"signed_days": total})
 
-        node = self.c.signed(MOD_SIGN, "RenewalPlaySignIn", {})
+        try:
+            node = self.c.signed(MOD_SIGN, "RenewalPlaySignIn", {})
+        except LoginExpired:
+            raise
+        except QMError as exc:
+            if exc.code == CODE_ALREADY_SIGNED:
+                return Result("vip_sign", name, True, "今日已签" + tail, skipped=True,
+                              extra={"signed_days": total})
+            if exc.code == CODE_VIP_SIGN_INELIGIBLE:
+                # 非会员/不符合参与条件属于服务端资格限制，不是登录或接口故障
+                return Result("vip_sign", name, True,
+                              "非会员或不符合福利站签到条件，跳过（业务码 {}）".format(exc.code),
+                              skipped=True, extra={"signed_days": total})
+            raise
         data2 = _data(node)
         if not _ok(node) and _ret(data2) not in (0, CODE_ALREADY_SIGNED):
             return Result("vip_sign", name, False, "签到失败（ret={}）".format(_ret(data2)))
@@ -1901,8 +1924,20 @@ class Tasks:
 
         prizes, stop = [], ""
         for _ in range(min(chances, 10)):          # 次数是免费的，尽量抽完；10 次/日足够
-            res = _data(self.c.signed(MOD_RENEW_LOTTERY, "DrawVipRenewActivity",
-                                      {"lotteryPageType": 1}))
+            try:
+                res = _data(self.c.signed(MOD_RENEW_LOTTERY, "DrawVipRenewActivity",
+                                          {"lotteryPageType": 1}))
+            except LoginExpired:
+                raise
+            except QMError as exc:
+                if exc.code == CODE_VIP_LOTTERY_INELIGIBLE:
+                    if not prizes:
+                        return Result("vip_lottery", name, True,
+                                      "非超级会员或不符合抽奖条件，跳过（业务码 {}）".format(exc.code),
+                                      skipped=True)
+                    stop = "业务码 {}".format(exc.code)
+                    break
+                raise
             if _ret(res) not in (0, None):
                 stop = "ret={}{}".format(_ret(res),
                                          "（" + clean_nick(res.get("msg") or res.get("Msg") or "") + "）"
@@ -1969,9 +2004,9 @@ class Tasks:
             return Result("coin_sign", name, True,
                           "{}，另有 {} 个奖励待领".format(detail, len(claimable)), skipped=True)
 
-        got, coins, already, fails = 0, 0, 0, 0
+        got, coins, already, fails, need_verify = 0, 0, 0, 0, 0
         seen = set()
-        for task in claimable:
+        for idx, task in enumerate(claimable):
             task_id = _task_id(task)
             if not task_id:
                 fails += 1
@@ -1983,12 +2018,20 @@ class Tasks:
             try:
                 node = self.c.mina(MOD_COIN_SIGN, "AwardPrize",
                                    {"ActID": act, "ScenesID": scene, "TaskID": task_id})
-            except Exception:                      # noqa: BLE001 单个失败继续
+            except LoginExpired:
+                raise
+            except Exception as exc:               # noqa: BLE001 单个失败继续
+                if _is_need_verify(exc):
+                    need_verify = len(claimable) - idx
+                    break
                 fails += 1
                 continue
             code = _app_ret(node) if isinstance(node, dict) and str(node.get("code", 0)) == "0" else None
             if code == CODE_COIN_TASK_CLAIMED:
                 already += 1
+            elif str(code) == str(CODE_NEED_VERIFY):
+                need_verify = len(claimable) - idx
+                break
             elif code == 0:
                 got += 1
                 coins += _dig_int(_app_data(node), ("awardValue", "RewardGold", "coinNum", "coin"), 0)
@@ -2001,9 +2044,12 @@ class Tasks:
             detail += " +{} 金币".format(coins)
         if already:
             detail += "，{} 个此前已领".format(already)
+        if need_verify:
+            detail += "，{} 个奖励需在 App 内完成安全验证后领取".format(need_verify)
         if fails:
             detail += "，{} 个领取失败".format(fails)
-        return Result("coin_sign", name, not fails, detail, coins=coins, skipped=signed and not got and not fails)
+        return Result("coin_sign", name, not fails, detail, coins=coins,
+                      skipped=signed and not got and not fails)
 
     # -- 9. 金币抽奖活动签到（附属签到） -------------------------------------
     def coin_lottery_sign(self, check_only: bool = False) -> Result:
@@ -2205,9 +2251,9 @@ class Tasks:
                 len(claimable), "、".join(str(_task_label(t)) for t in claimable[:5]))
             return Result("daily_task_claim", name, True, detail + timer_detail, skipped=True)
 
-        claimed, coins, fails, already = [], 0, 0, 0
+        claimed, coins, fails, already, need_verify = [], 0, 0, 0, 0
         seen = set()
-        for task in claimable:
+        for idx, task in enumerate(claimable):
             task_id = _task_id(task)
             act_id = task.get("_actID") or DAILY_TASK_ACT_ID
             if not task_id:
@@ -2222,12 +2268,28 @@ class Tasks:
                                   {"actID": act_id, "TaskID": task_id},
                                   ct=23, cv=0, mesh="DevopsBase",
                                   cgi_key="AwardTaskPrize")
+            except LoginExpired:
+                raise
+            except QMError as exc:
+                code = str(getattr(exc, "code", "") or "")
+                if code == str(CODE_NEED_VERIFY):
+                    # 服务端要求先在 App 内过腾讯验证码，后面的任务同样会被拦，直接停止
+                    need_verify = len(claimable) - idx
+                    break
+                if code in (str(CODE_COIN_TASK_CLAIMED), "14816772"):
+                    already += 1
+                    continue
+                fails += 1
+                continue
             except Exception:                      # noqa: BLE001 单个失败继续
                 fails += 1
                 continue
             code = _app_ret(node) if isinstance(node, dict) and str(node.get("code", 0)) == "0" else None
             if code in (CODE_COIN_TASK_CLAIMED, 14816772):
                 already += 1
+            elif str(code) == str(CODE_NEED_VERIFY):
+                need_verify = len(claimable) - idx
+                break
             elif code == 0:
                 claimed.append(str(_task_label(task)))
                 coins += _dig_int(_app_data(node), ("awardValue", "RewardGold", "coinNum", "coin"), 0)
@@ -2241,16 +2303,26 @@ class Tasks:
                 detail += " 等"
             if coins:
                 detail += "，共 +{} 金币".format(coins)
-            if fails:
-                detail += "，{} 个奖励领取失败".format(fails)
+        elif need_verify:
+            detail = "{} 个奖励需在 App 内完成安全验证后领取（业务码 {}，请在 QQ 音乐 App 金币中心手动领取）".format(
+                need_verify, CODE_NEED_VERIFY)
         elif fails:
             detail = "{} 个奖励领取失败".format(fails)
-        else:
+        elif already:
             return Result("daily_task_claim", name, True,
                           "{} 个奖励均已领取".format(already) + timer_detail, skipped=True)
-        if already:
+        else:
+            return Result("daily_task_claim", name, True,
+                          "无可领奖励" + timer_detail, skipped=True)
+        if claimed and need_verify:
+            detail += "，另有 {} 个奖励需在 App 内完成安全验证后领取（业务码 {}）".format(
+                need_verify, CODE_NEED_VERIFY)
+        if fails and (claimed or need_verify):
+            detail += "，{} 个奖励领取失败".format(fails)
+        if already and (claimed or need_verify):
             detail += "，{} 个此前已领".format(already)
-        return Result("daily_task_claim", name, not fails, detail + timer_detail, coins=coins)
+        return Result("daily_task_claim", name, not fails, detail + timer_detail,
+                      coins=coins, skipped=not fails and not claimed)
 
     def _fetch_daily_tasks(self):
         """返回首个有任务的页面。只有各页都查询成功且无任务时才返回空列表。"""
@@ -2644,16 +2716,21 @@ class AppTasks(object):
             return res
         done, fails = [], []
         already_claimed = 0
-        app_only = 0
-        for task in ready:
+        need_verify = 0
+        for idx, task in enumerate(ready):
             act, task_id = task["_actID"], task["ID"]
             try:
                 ret, gain, _ = self._award(act, task_id)
+            except LoginExpired:
+                raise
             except Exception as exc:
                 code = str(getattr(exc, "code", "") or "")
-                if code == "109999" or "109999" in str(exc):
-                    # 服务端要求 App 内领取（如定时宝箱），脚本拿不到，属预期
-                    app_only += 1
+                if _is_need_verify(exc):
+                    # 服务端要求先在 App 内过腾讯验证码，后面的任务同样会被拦
+                    need_verify = len(ready) - idx
+                    break
+                if code in (str(CODE_COIN_TASK_CLAIMED), "14816772"):
+                    already_claimed += 1
                     continue
                 fails.append("{}/{}：{}".format(act, task_id, redact(str(exc))))
                 continue
@@ -2662,8 +2739,9 @@ class AppTasks(object):
                 done.append(str(task.get("Name") or task_id))
             elif ret in (100004, 14816772):
                 already_claimed += 1
-            elif str(ret) == "109999":
-                app_only += 1
+            elif str(ret) == str(CODE_NEED_VERIFY):
+                need_verify = len(ready) - idx
+                break
             else:
                 fails.append("{}/{} ret={}".format(act, task_id, ret))
             sleep(random.uniform(0.6, 1.4))
@@ -2674,17 +2752,17 @@ class AppTasks(object):
         if already_claimed:
             detail = "{} 项已领取".format(already_claimed)
             res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
-        if app_only:
-            detail = "{} 项需在 App 内领取".format(app_only)
+        if need_verify:
+            detail = "{} 项需在 App 内完成安全验证后领取".format(need_verify)
             res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
-            res.skipped = "需 App 领取"
+            res.skipped = "需 App 验证"
         if fails:
             res.ok = False
             detail = "领取失败 {} 项（{}）".format(len(fails), "、".join(fails[:4]))
             res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
-        elif not done:
+        elif not done and not need_verify:
             res.skipped = "无新增"
-            res.detail += "，无新增奖励"
+            res.detail = (res.detail + "，无新增奖励") if res.detail else "无新增奖励"
         return res
 
     @staticmethod
@@ -2723,8 +2801,8 @@ class AppTasks(object):
     @staticmethod
     def _checkin_failure(key, exc):
         code = str(getattr(exc, "code", ""))
-        if code == "109999":
-            return Result(key, MODULE_LABELS[key], True, "需在 App 内验证或领取", skipped=True)
+        if code == str(CODE_NEED_VERIFY):
+            return Result(key, MODULE_LABELS[key], True, "需在 App 内完成安全验证后领取", skipped=True)
         if code in (str(CODE_COIN_TASK_CLAIMED), "14816772"):
             return Result(key, MODULE_LABELS[key], True, "该奖励已领取", skipped=True)
         return Result(key, MODULE_LABELS[key], False, redact(str(exc))[:120])
@@ -3473,17 +3551,24 @@ class AppTasks(object):
             return Result(key, name, True, detail, skipped=True)
 
         done, fails, coins = [], [], 0
+        need_verify = 0
 
         def claim(task, act, tid):
-            nonlocal coins
+            nonlocal coins, need_verify
             try:
                 ret, gain, _ = self._award(act, tid)
             except LoginExpired:
                 raise
             except Exception as exc:                # noqa: BLE001 领奖失败按模块失败记
+                if _is_need_verify(exc):
+                    need_verify += 1
+                    return False
                 fails.append("{}：{}".format(_app_task_label(task), redact(str(exc))[:60]))
                 return False
             if ret in (CODE_COIN_TASK_CLAIMED, 14816772):
+                return False
+            if str(ret) == str(CODE_NEED_VERIFY):
+                need_verify += 1
                 return False
             if ret != 0:
                 fails.append("{} ret={}".format(_app_task_label(task), ret))
@@ -3493,6 +3578,8 @@ class AppTasks(object):
             return True
 
         for task in reportable:
+            if need_verify:
+                break
             act = task.get("_actID") or APP_TASK_ACT_ID
             tid = task.get("ID")
             if not tid:
@@ -3524,6 +3611,8 @@ class AppTasks(object):
                 sleep(random.uniform(0.5, 1.0))
 
         for task in exchange_claims:
+            if need_verify:
+                break
             if str(task.get("State")) != "2":
                 continue
             claim(task, task.get("_actID") or APP_TASK_ACT_ID, task.get("ID"))
@@ -3538,6 +3627,8 @@ class AppTasks(object):
                 detail += "（+{} 金币）".format(coins)
         else:
             detail = "暂无可做的商城任务"
+        if need_verify:
+            detail += "；{} 项需在 App 内完成安全验证后领取".format(need_verify)
         if fails:
             detail += "；失败 {} 项：{}".format(len(fails), "、".join(fails[:4]))
         res = Result(key, name, not fails, detail, coins=coins, skipped=not done and not fails)
@@ -3568,11 +3659,15 @@ class AppTasks(object):
             except LoginExpired:
                 raise
             except Exception as exc:                # noqa: BLE001
+                if _is_need_verify(exc):
+                    return Result(key, name, True, "需在 App 内完成安全验证后领取", skipped=True)
                 return Result(key, name, False, "领奖失败：{}".format(redact(str(exc))[:80]))
             if ret == 0:
                 return Result(key, name, True, "领取金币兑换任务奖励 +{} 金币".format(gain), coins=gain)
             if ret in (CODE_COIN_TASK_CLAIMED, 14816772):
                 return Result(key, name, True, "金币兑换任务奖励已领过", skipped=True)
+            if str(ret) == str(CODE_NEED_VERIFY):
+                return Result(key, name, True, "需在 App 内完成安全验证后领取", skipped=True)
             return Result(key, name, False, "领奖失败 ret={}".format(ret))
         if state != "1":
             return Result(key, name, True, "金币兑换任务状态 {}，跳过".format(state), skipped=True)

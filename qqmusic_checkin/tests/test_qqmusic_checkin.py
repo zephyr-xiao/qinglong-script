@@ -261,3 +261,132 @@ class NotifyAndProxyHelpersTest(unittest.TestCase):
             self.assertFalse(mod.notify_enabled())
         with mock.patch.dict(os.environ, {"QQMUSIC_PUSH": "0"}, clear=True):
             self.assertFalse(mod.notify_enabled())
+
+
+class BusinessCodeToleranceTest(unittest.TestCase):
+    """业务码/安全验证码不应被误报为登录失效或任务失败。"""
+
+    def test_check_error_message_not_auth_failed(self):
+        with self.assertRaises(mod.QMError) as ctx:
+            mod.QMClient._check(None, {"code": 0}, {"code": 14822158}, "RenewalPlaySignIn")
+        self.assertEqual(ctx.exception.code, mod.CODE_VIP_SIGN_INELIGIBLE)
+        self.assertIn("业务码", str(ctx.exception))
+        self.assertNotIn("鉴权失败", str(ctx.exception))
+
+    def test_login_expired_still_raises(self):
+        with self.assertRaises(mod.LoginExpired):
+            mod.QMClient._check(None, {"code": 0}, {"code": 2000}, "Test")
+        with self.assertRaises(mod.LoginExpired):
+            mod.QMClient._check(None, {"code": 1000}, {"code": 0}, "Test")
+
+    def _month_data(self, param):
+        return {"code": 0, "data": {"days": [{"day": 1, "signInStatus": 1}],
+                                    "signInDays": 0}}
+
+    def test_vip_sign_ineligible_is_skipped(self):
+        def sign_in(param):
+            raise mod.QMError("RenewalPlaySignIn 返回业务码（outer=0 inner=14822158）",
+                              mod.CODE_VIP_SIGN_INELIGIBLE)
+
+        routes = {
+            (mod.MOD_SIGN, "GetMonthSignInData"): self._month_data,
+            (mod.MOD_SIGN, "RenewalPlaySignIn"): sign_in,
+        }
+        res = mod.Tasks(FakeClient(routes), mod.Logger()).vip_sign()
+        self.assertTrue(res.ok, res.detail)
+        self.assertTrue(res.skipped)
+        self.assertIn("14822158", res.detail)
+        self.assertNotIn("失败", res.detail)
+
+    def test_vip_sign_already_signed_code_is_skipped(self):
+        def sign_in(param):
+            raise mod.QMError("RenewalPlaySignIn 返回业务码（outer=0 inner=14822150）",
+                              mod.CODE_ALREADY_SIGNED)
+
+        routes = {
+            (mod.MOD_SIGN, "GetMonthSignInData"): self._month_data,
+            (mod.MOD_SIGN, "RenewalPlaySignIn"): sign_in,
+        }
+        res = mod.Tasks(FakeClient(routes), mod.Logger()).vip_sign()
+        self.assertTrue(res.ok, res.detail)
+        self.assertTrue(res.skipped)
+        self.assertIn("今日已签", res.detail)
+
+    def test_vip_lottery_ineligible_is_skipped(self):
+        def draw(param):
+            raise mod.QMError("DrawVipRenewActivity 返回业务码（outer=0 inner=14816513）",
+                              mod.CODE_VIP_LOTTERY_INELIGIBLE)
+
+        routes = {
+            (mod.MOD_RENEW_LOTTERY, "QueryVipRenewDrawInfo"):
+                lambda p: {"code": 0, "data": {"lotteryCount": 1}},
+            (mod.MOD_RENEW_LOTTERY, "DrawVipRenewActivity"): draw,
+        }
+        res = mod.Tasks(FakeClient(routes), mod.Logger()).vip_lottery()
+        self.assertTrue(res.ok, res.detail)
+        self.assertTrue(res.skipped)
+        self.assertIn("14816513", res.detail)
+        self.assertNotIn("失败", res.detail)
+
+    def test_daily_task_claim_verify_required_is_skipped(self):
+        tasks = [
+            {"ID": "Z1DhoMK", "Type": 8000, "Name": "去小程序听歌5分钟", "State": 2,
+             "PrizeList": [{"Type": 12, "Value": 30}]},
+            {"ID": "2aFHxa", "Type": 1001, "Name": "通知权限开启领金币", "State": 2,
+             "PrizeList": [{"Type": 12, "Value": 20}]},
+        ]
+        floors = {"code": 0, "data": {"Floors": [{"Fid": 193, "ItemList": [
+            {"ResourceConf": {"ActID": "Z1NRf2o",
+                              "ActTaskModule": {"TaskList": tasks}}}]}]}}
+
+        class Client(FakeClient):
+            def app(self, module, method, param=None, **kwargs):
+                self.calls.append((module, method, dict(param or {}), {}))
+                if method == "GetFloors":
+                    return floors
+                if method == "AwardTaskPrize":
+                    raise mod.QMError("AwardTaskPrize 返回业务码（outer=0 inner=109999）",
+                                      mod.CODE_NEED_VERIFY)
+                raise AssertionError("未预期调用：{}".format(method))
+
+        client = Client({})
+        res = mod.Tasks(client, mod.Logger()).daily_task_claim()
+        self.assertTrue(res.ok, res.detail)
+        self.assertTrue(res.skipped)
+        self.assertIn("安全验证", res.detail)
+        self.assertIn("109999", res.detail)
+        self.assertNotIn("领取失败", res.detail)
+        # 命中 109999 后停止后续领奖请求
+        self.assertEqual([c[1] for c in client.calls].count("AwardTaskPrize"), 1)
+
+    def test_app_task_claim_verify_required_is_skipped(self):
+        def award(param):
+            raise mod.QMError("AwardTaskPrize 返回业务码（outer=0 inner=109999）",
+                              mod.CODE_NEED_VERIFY)
+
+        client = FakeClient({(mod.MOD_ACT_TASK, "AwardTaskPrize"): award})
+        tasks = [{"ID": "26EIHk", "_actID": "Z1NRf2o", "State": 2, "Name": "定时领金币",
+                  "PrizeList": [{"Type": 12, "Value": 24}]}]
+        res = mod.AppTasks(client, mod.Logger())._claim_ready(tasks, "App任务领奖", False)
+        self.assertTrue(res.ok, res.detail)
+        self.assertTrue(res.skipped)
+        self.assertIn("安全验证", res.detail)
+        self.assertNotIn("失败", res.detail)
+
+    def test_mall_task_verify_required_is_not_failure(self):
+        tasks = [{"ID": "1QVp8a", "Name": "浏览商城", "Type": 1005, "State": 2,
+                  "TaskFinishTime": 0, "TaskMaxTimes": 3,
+                  "PrizeList": [{"Type": 12, "Value": 50}]}]
+        routes = {
+            (mod.MOD_ACT_TASK, "GetTaskModules"):
+                lambda p: _module_node(mod.MALL_TASK_MODULE_ID, tasks),
+            (mod.MOD_ACT_TASK, "AwardTaskPrize"):
+                lambda p: (_ for _ in ()).throw(mod.QMError(
+                    "AwardTaskPrize 返回业务码（outer=0 inner=109999）", mod.CODE_NEED_VERIFY)),
+        }
+        client = FakeClient(routes)
+        res = mod.AppTasks(client, mod.Logger()).mall_task()
+        self.assertTrue(res.ok, res.detail)
+        self.assertTrue(res.skipped)
+        self.assertIn("安全验证", res.detail)
+        self.assertNotIn("失败", res.detail)
