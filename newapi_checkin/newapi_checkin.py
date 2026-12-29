@@ -9,7 +9,7 @@ cron: 8 8 * * *
 支持站点：
   - 可萌中转站      (api456.me, New API)               Bearer Token
   - 哈基米 API 站   (api.gemai.cc, New API)            New-Api-User Header
-  - DZZI.AI 大肘子API (api.dzzi.ai, New API)            Bearer Token（登录含算术图形验证码）
+  - DZZI.AI 大肘子API (api.dzzi.ai, New API)            Bearer Token（登录含 6 位字母数字图形验证码）
   - 自定义任意 API 站                                    通过 QZD_CUSTOM JSON 配置
 
 环境变量：
@@ -27,7 +27,7 @@ cron: 8 8 * * *
   QZD_VLM_TIMEOUT   秒          默认 90，视觉模型请求超时（思考型模型会更慢）
   QZD_VLM_MAX_TOKENS 默认 3000，视觉模型最大输出（思考型模型给小了会只思考不回答）
   QZD_VLM_PROXY     代理地址    默认空，仅视觉模型请求使用
-  QZD_CAPTCHA_ATTEMPTS  默认 3，图形验证码最多重试次数
+  QZD_CAPTCHA_ATTEMPTS  默认 5，图形验证码最多重试次数
 
 作者: zephyr_xiao（基于源项目改写）
 """
@@ -162,7 +162,7 @@ SITE_PRESETS = {
             "login_method": "POST",
             "login_body_template": '{"username": "{{username}}", "password": "{{password}}"}',
             "login_content_type": "application/json",
-            # 站点开启了 login_captcha（算术图形验证码）：登录必须带 captcha_id + 答案，
+            # 站点开启了 login_captcha（6 位字母数字图形验证码）：登录必须带 captcha_id + 答案，
             # 答案由视觉模型读图得出（见下方 visual captcha 一节）
             "captcha_config": {
                 "url": "https://api.dzzi.ai/api/captcha",
@@ -598,7 +598,7 @@ def execute_signin(site_key: str, api_config: dict, username: str, password: str
 def _do_login(session, config, username, password):
     """登录并提取 token，返回 (ok, token, error, login_data)。
 
-    站点配置了 captcha_config（如 DZZI 的算术图形验证码）时改走验证码分支，
+    站点配置了 captcha_config（如 DZZI 的字母数字图形验证码）时改走验证码分支，
     其余站点逻辑完全不变，调用方无需感知。
     """
     if (config.get("captcha_config") or {}) and (config.get("login_url") or "").strip():
@@ -609,9 +609,9 @@ def _do_login(session, config, username, password):
 # ====================== 图形验证码（视觉模型识别） ======================
 
 CAPTCHA_PROMPT = (
-    "这是一张算术验证码图片，内容是两位数以内的四则运算，形如 a+b=?、a-b=?、a×b=?、a÷b=?。"
-    "请仔细识别图中的算式并算出结果，只输出 JSON，不要输出解释或代码块标记："
-    '{"expression": "11-3", "answer": 8}'
+    "这是一张字符验证码图片，共 6 个扭曲的字母或数字（不区分大小写），从左到右排列。"
+    "请逐字符仔细辨认，把 6 个字符用空格分开输出（例如：A B C D E F），"
+    "每个位置都必须有字符，不要遗漏，也不要输出其他内容。"
 )
 
 
@@ -638,35 +638,12 @@ def _vlm_settings():
     return settings, ""
 
 
-def _eval_arith(expression: str):
-    """把 a+b / a-b / a×b / a÷b 算出整数结果；表达式非法或除不尽返回 None。"""
-    if not isinstance(expression, str):
-        return None
-    text = (
-        expression.replace(" ", "")
-        .replace("−", "-")
-        .replace("x", "×")
-        .replace("X", "×")
-        .replace("*", "×")
-        .replace("/", "÷")
-    )
-    match = re.fullmatch(r"(\d{1,3})([+\-×÷])(\d{1,3})", text)
-    if not match:
-        return None
-    left, op, right = int(match.group(1)), match.group(2), int(match.group(3))
-    if op == "+":
-        return left + right
-    if op == "-":
-        return left - right
-    if op == "×":
-        return left * right
-    if right == 0 or left % right != 0:
-        return None
-    return left // right
-
-
 def _parse_captcha_answer(content: str):
-    """从模型回复里解析 (answer, expression, error)，并用本地复算兜住模型的算术失误。"""
+    """从模型回复里解析 6 位验证码，返回 (answer, raw, error)。
+
+    站点验证码是 6 位扭曲字母数字（不区分大小写），模型回复可能是空格分隔的
+    字符、JSON（如 {"text": "..."}）或夹带说明的文本，统一抽取 6 位字母数字串并转大写。
+    """
     text = (content or "").strip()
     if not text:
         return None, "", "视觉模型返回空内容"
@@ -674,42 +651,40 @@ def _parse_captcha_answer(content: str):
     if fenced:
         text = fenced.group(1).strip()
 
-    data = None
+    source = text
     object_match = re.search(r"\{.*\}", text, re.S)
     if object_match:
         try:
             data = json.loads(object_match.group(0))
         except Exception:
             data = None
+        if isinstance(data, dict):
+            # JSON 回复优先取有效字段，避免把字段名/其他说明误当成验证码
+            source = ""
+            for key in ("text", "answer", "captcha", "result", "expression"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    candidate = value.strip()
+                    if len(re.sub(r"[^A-Za-z0-9]", "", candidate)) >= 4:
+                        source = candidate
+                        break
 
-    expression = ""
-    raw_answer = text
-    if isinstance(data, dict):
-        expression = str(data.get("expression") or "").strip()
-        raw_answer = data.get("answer", data.get("result", ""))
-
-    try:
-        answer = int(float(str(raw_answer).strip()))
-    except Exception:
-        answer = None
-
-    computed = _eval_arith(expression) if expression else None
-    if computed is not None:
-        # 模型看对了但算错了这种情况，复算能兜住，所以以复算值为准
-        if answer is not None and answer != computed:
-            print(f"  ⚠️ 视觉模型答案 {answer} 与算式 {expression}={computed} 不一致，采用复算值")
-        return computed, expression, ""
-    if answer is not None:
-        return answer, expression, ""
-    if not isinstance(data, dict):
-        # 模型没按 JSON 回，但回复里带了完整算式（如 "11-3=8"）时也能算出来
-        expr_match = re.search(r"\d{1,3}\s*[+\-×÷xX*/]\s*\d{1,3}", text)
-        if expr_match:
-            fallback_expr = expr_match.group(0).replace(" ", "")
-            fallback_value = _eval_arith(fallback_expr)
-            if fallback_value is not None:
-                return fallback_value, fallback_expr, ""
-    return None, expression, f"无法从模型回复解析答案: {text[:120]}"
+    # 去掉空白与标点后正好 6 位（如 "E 5 H C H T"）
+    compact = re.sub(r"[^A-Za-z0-9]", "", source)
+    if len(compact) == 6:
+        return compact.upper(), source[:120], ""
+    # 夹带说明文字时，找空格分隔的 6 个单字符（如 "验证码是 E 5 H C H T，共 6 个"）
+    spaced = re.search(
+        r"(?<![A-Za-z0-9])[A-Za-z0-9](?:[\s,，、|/]+[A-Za-z0-9]){5}(?![A-Za-z0-9])", source
+    )
+    if spaced:
+        chars = re.findall(r"[A-Za-z0-9]", spaced.group(0))
+        if len(chars) == 6:
+            return "".join(chars).upper(), source[:120], ""
+    tokens = re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9]{6}(?![A-Za-z0-9])", source)
+    if tokens:
+        return tokens[0].upper(), source[:120], ""
+    return None, source[:120], f"无法从模型回复解析 6 位验证码: {text[:120]}"
 
 
 def _solve_captcha_with_vlm(image_data_uri: str):
@@ -784,10 +759,10 @@ def _solve_captcha_with_vlm(image_data_uri: str):
     # 思考型模型（如 nemotron-vl）可能把内容全放在 reasoning_content 里
     reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
     if reasoning:
-        answer, expression, _ = _parse_captcha_answer(reasoning)
+        answer, raw, _ = _parse_captcha_answer(reasoning)
         if answer is not None:
             print("  ⚠️ 视觉模型只返回了思考内容，已从思考过程里解析答案")
-            return answer, expression, ""
+            return answer, raw, ""
 
     return None, "", (
         f"视觉模型返回空内容（当前 max_tokens={settings['max_tokens']}，"
@@ -849,9 +824,9 @@ def _is_captcha_error(resp_data, captcha_config: dict) -> bool:
 
 
 def _do_login_with_captcha(session, config, username, password):
-    """带图形验证码的登录：取图 -> 视觉模型算答案 -> 提交，验证码错误则换图重试。"""
+    """带图形验证码的登录：取图 -> 视觉模型识别字符 -> 提交，验证码错误则换图重试。"""
     captcha_config = config.get("captcha_config") or {}
-    attempts = max(1, env_int("QZD_CAPTCHA_ATTEMPTS", 3))
+    attempts = max(1, env_int("QZD_CAPTCHA_ATTEMPTS", 5))
     last_error = ""
     for attempt in range(1, attempts + 1):
         captcha_id, image_uri, err = _fetch_captcha(session, captcha_config)
@@ -860,12 +835,12 @@ def _do_login_with_captcha(session, config, username, password):
             print(f"  ⚠️ 拉取验证码失败 ({attempt}/{attempts}): {err}")
             continue
 
-        answer, expression, err = _solve_captcha_with_vlm(image_uri)
+        answer, _, err = _solve_captcha_with_vlm(image_uri)
         if answer is None:
             last_error = err or "视觉模型未能给出答案"
             print(f"  ⚠️ 识别验证码失败 ({attempt}/{attempts}): {last_error}")
             continue
-        print(f"  🧮 验证码识别: {expression or '?'} = {answer}")
+        print(f"  🧮 验证码识别: {answer}")
 
         login_url = _build_captcha_login_url(
             (config.get("login_url") or "").strip(), captcha_config, captcha_id, answer

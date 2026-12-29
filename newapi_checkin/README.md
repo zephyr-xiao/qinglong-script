@@ -1,6 +1,6 @@
 # New API 站点自动签到
 
-适配青龙面板的 New API 系列站点签到，支持多站点多账号，内置可萌中转站、哈基米 API 站、DZZI.AI，也可用 JSON 扩展任意 API 站或 Discuz 论坛。签到后展示账户余额（内置站已预配），并显示当日首签获得的额度；登录成功后缓存凭证跳过登录；DZZI 的算术图形验证码需配置视觉大模型（`QZD_VLM`）识别。
+适配青龙面板的 New API 系列站点签到，支持多站点多账号，内置可萌中转站、哈基米 API 站、DZZI.AI，也可用 JSON 扩展任意 API 站或 Discuz 论坛。签到后展示账户余额（内置站已预配），并显示当日首签获得的额度；登录成功后缓存凭证跳过登录；DZZI 的 6 位字母数字图形验证码需配置视觉大模型（`QZD_VLM`）识别。
 
 ## 青龙任务命令
 
@@ -29,9 +29,9 @@ task newapi_checkin/newapi_checkin.py
 | `QZD_VLM_TIMEOUT` | 否 | `90` | 视觉模型请求超时秒（思考型模型更慢） |
 | `QZD_VLM_MAX_TOKENS` | 否 | `3000` | 视觉模型最大输出；思考型模型给小了会只思考、`content` 为空 |
 | `QZD_VLM_PROXY` | 否 | 空 | 仅视觉模型请求用的代理；不填则直连，不继承 `QZD_PROXY` |
-| `QZD_CAPTCHA_ATTEMPTS` | 否 | `3` | 图形验证码最多重试次数 |
+| `QZD_CAPTCHA_ATTEMPTS` | 否 | `5` | 图形验证码最多重试次数 |
 
-内置站点：`api456`（api456.me，Bearer Token / PAT）、`gemai`（api.gemai.cc，New-Api-User Header）、`dzzi`（api.dzzi.ai，Bearer Token + 算术图形验证码）。
+内置站点：`api456`（api456.me，Bearer Token / PAT）、`gemai`（api.gemai.cc，New-Api-User Header）、`dzzi`（api.dzzi.ai，Bearer Token + 6 位字母数字图形验证码）。
 
 > **可萌已启用 Cloudflare Turnstile**：登录接口要求浏览器验证码，脚本无法自动通过。请用站点后台的访问令牌（PAT）代替账密登录，见下方「常见问题」。
 
@@ -75,7 +75,7 @@ task newapi_checkin/newapi_checkin.py
 - **可萌报 `TURNSTILE_REQUIRED` / 「登录已启用 Cloudflare Turnstile」** → 站点登录加了人机验证，账密登录不可用。打开 https://api456.me/security → **Access tokens** → **Create access token**：名称随意（如 `qinglong-checkin`），有效期选 **Never expires**，权限勾选 **钱包 → 编辑**（`wallet:write`）和 **个人资料 → 查看**（`profile:read`）；创建后复制 `nap_...`，填入青龙环境变量 `QZD_API456_TOKEN`。脚本会跳过登录直接签到，不写 `.token` 缓存；PAT 失效时到同一页面重新创建即可。
 - **DZZI 报「未配置 QZD_VLM」/「QZD_VLM 格式应为 base_url#api_key#model」** → 按上面三段格式补全；只影响 DZZI，其余站点照常签到。
 - **「视觉模型返回空内容」** → 思考型模型的典型表现，token 预算被思考过程吃光；调大 `QZD_VLM_MAX_TOKENS`（如 `4096`）与 `QZD_VLM_TIMEOUT`（如 `120`）。
-- **「图形验证码未通过（已重试 N 次）」** → 换更强的视觉模型或调大 `QZD_CAPTCHA_ATTEMPTS`；日志出现「视觉模型返回 HTTP xxx」多为欠费或模型不支持图片；下次运行若会话 Cookie 仍有效会走 refresh 续期，不再触发验证码。
+- **「图形验证码未通过（已重试 N 次）」** → DZZI 的验证码是 6 位扭曲字母数字，视觉模型单次识别可能漏字或混淆相似字符（如 T/7、5/S），每次失败会自动换图重试；仍失败可换更强的视觉模型或调大 `QZD_CAPTCHA_ATTEMPTS`。日志出现「视觉模型返回 HTTP xxx」多为欠费或模型不支持图片；下次运行若会话 Cookie 仍有效会走 refresh 续期，不再触发验证码。
 - **日志报 401** → 脚本自动重新登录重试一次；反复出现可删 `.token/` 强制重登。
 - **未设置任何站点变量** → 打印提示后退出；临时停用某站只需在青龙里禁用对应变量，不必删除。
 - **缺少 `requests`** → 按「依赖安装」安装即可。

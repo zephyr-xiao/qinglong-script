@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """图形验证码登录与 token 刷新的单元测试（全部打桩，不发真实请求）。
 
-覆盖：算术复算、视觉模型回复解析、验证码参数拼接、验证码错误重试、
+覆盖：验证码字符解析、视觉模型回复解析、验证码参数拼接、验证码错误重试、
 配置缺失时的明确报错、会话刷新免登录、缓存载荷扩展。
 测试数据一律使用 example.com / test123 之类的占位值。
 """
@@ -111,56 +111,48 @@ def base_config():
     }
 
 
-class TestEvalArith(unittest.TestCase):
-    def test_basic_operations(self):
-        self.assertEqual(nap._eval_arith("9+19"), 28)
-        self.assertEqual(nap._eval_arith("11-3"), 8)
-        self.assertEqual(nap._eval_arith("5×4"), 20)
-        self.assertEqual(nap._eval_arith("28÷4"), 7)
-
-    def test_operator_variants_normalized(self):
-        self.assertEqual(nap._eval_arith("12x4"), 48)
-        self.assertEqual(nap._eval_arith("12X4"), 48)
-        self.assertEqual(nap._eval_arith("12*4"), 48)
-        self.assertEqual(nap._eval_arith("12/4"), 3)
-        self.assertEqual(nap._eval_arith("12 − 3"), 9)
-
-    def test_invalid_expressions(self):
-        for bad in ("", "abc", "1+", "+1", "7÷0", "10÷4", "1+2+3", None):
-            self.assertIsNone(nap._eval_arith(bad), msg=f"{bad!r} 应判为非法")
-
-
 class TestParseCaptchaAnswer(unittest.TestCase):
-    def test_plain_json(self):
-        answer, expression, err = nap._parse_captcha_answer('{"expression": "11-3", "answer": 8}')
-        self.assertEqual((answer, expression, err), (8, "11-3", ""))
+    def test_space_separated_chars(self):
+        answer, raw, err = nap._parse_captcha_answer("E 5 H C H T")
+        self.assertEqual((answer, raw, err), ("E5HCHT", "E 5 H C H T", ""))
 
-    def test_fenced_json(self):
-        content = '```json\n{"expression": "28÷4", "answer": 7}\n```'
-        answer, expression, err = nap._parse_captcha_answer(content)
-        self.assertEqual(answer, 7)
-        self.assertEqual(expression, "28÷4")
-        self.assertEqual(err, "")
+    def test_plain_string_lowercase(self):
+        answer, _, err = nap._parse_captcha_answer("2ccw5x")
+        self.assertEqual((answer, err), ("2CCW5X", ""))
 
-    def test_answer_mismatch_uses_computed_value(self):
-        """模型把 4×8 算成 12 时，用本地复算的 32，避免把明显不自洽的答案提交上去。"""
-        answer, _, err = nap._parse_captcha_answer('{"expression": "4×8", "answer": 12}')
-        self.assertEqual(answer, 32)
-        self.assertEqual(err, "")
+    def test_json_text_field(self):
+        answer, _, err = nap._parse_captcha_answer('{"text": "5t92mw"}')
+        self.assertEqual((answer, err), ("5T92MW", ""))
 
-    def test_plain_number_fallback(self):
-        answer, expression, err = nap._parse_captcha_answer("17")
-        self.assertEqual((answer, expression), (17, ""))
+    def test_json_answer_field(self):
+        answer, _, err = nap._parse_captcha_answer('{"answer": "E5HCHT"}')
+        self.assertEqual((answer, err), ("E5HCHT", ""))
+
+    def test_fenced_json_with_null_answer(self):
+        """模型把字符放在 expression 字段、answer 为 null 时也要能解析。"""
+        content = '```json\n{"expression": "E5HCHT", "answer": null}\n```'
+        answer, _, err = nap._parse_captcha_answer(content)
+        self.assertEqual((answer, err), ("E5HCHT", ""))
+
+    def test_json_invalid_answer_falls_back_to_expression(self):
+        content = '{"expression": "E5HCHT", "answer": "无法计算"}'
+        answer, _, err = nap._parse_captcha_answer(content)
+        self.assertEqual((answer, err), ("E5HCHT", ""))
+
+    def test_text_with_prefix_suffix(self):
+        answer, _, err = nap._parse_captcha_answer("识别结果是 E5HCHT。")
+        self.assertEqual((answer, err), ("E5HCHT", ""))
+
+    def test_wrong_length_rejected(self):
+        """模型漏读字符（只有 5 位）时不提交，交给上层换图重试。"""
+        answer, _, err = nap._parse_captcha_answer("E 5 H C T")
+        self.assertIsNone(answer)
+        self.assertIn("无法从模型回复解析 6 位验证码", err)
 
     def test_unparsable(self):
         answer, _, err = nap._parse_captcha_answer("我看不清这张图")
         self.assertIsNone(answer)
-        self.assertIn("无法从模型回复解析答案", err)
-
-    def test_expression_embedded_in_plain_text(self):
-        """模型没按 JSON 回、但文本里带完整算式时也要能算出来。"""
-        answer, expression, err = nap._parse_captcha_answer("图中算式为 11-3=8")
-        self.assertEqual((answer, expression, err), (8, "11-3", ""))
+        self.assertIn("无法从模型回复解析 6 位验证码", err)
 
 
 class TestCaptchaLoginUrl(unittest.TestCase):
@@ -169,21 +161,21 @@ class TestCaptchaLoginUrl(unittest.TestCase):
             "https://example.com/api/user/login",
             base_config()["captcha_config"],
             "cid-1",
-            8,
+            "E5HCHT",
         )
-        self.assertIn("?turnstile=&captcha_id=cid-1&captcha=8", url)
+        self.assertIn("?turnstile=&captcha_id=cid-1&captcha=E5HCHT", url)
 
     def test_appends_to_existing_query(self):
         url = nap._build_captcha_login_url(
             "https://example.com/api/user/login?foo=1",
             base_config()["captcha_config"],
             "cid-1",
-            8,
+            "E5HCHT",
         )
-        self.assertIn("foo=1&turnstile=&captcha_id=cid-1&captcha=8", url)
+        self.assertIn("foo=1&turnstile=&captcha_id=cid-1&captcha=E5HCHT", url)
 
     def test_without_login_query_returns_original(self):
-        url = nap._build_captcha_login_url("https://example.com/login", {}, "cid", 1)
+        url = nap._build_captcha_login_url("https://example.com/login", {}, "cid", "E5HCHT")
         self.assertEqual(url, "https://example.com/login")
 
 
@@ -197,7 +189,7 @@ class TestCaptchaLoginFlow(unittest.TestCase):
         with mock.patch.object(nap, "_fetch_captcha",
                                side_effect=[("cid-1", "data:image/png;base64,AAAA", ""),
                                             ("cid-2", "data:image/png;base64,BBBB", "")]), \
-             mock.patch.object(nap, "_solve_captcha_with_vlm", return_value=(8, "11-3", "")):
+             mock.patch.object(nap, "_solve_captcha_with_vlm", return_value=("E5HCHT", "", "")):
             ok, token, err, _ = nap._do_login(session, config, "demo_user", "test123")
 
         self.assertTrue(ok, msg=err)
@@ -214,7 +206,7 @@ class TestCaptchaLoginFlow(unittest.TestCase):
              mock.patch.object(nap, "_fetch_captcha",
                                side_effect=[("cid-1", "data:image/png;base64,AAAA", ""),
                                             ("cid-2", "data:image/png;base64,BBBB", "")]), \
-             mock.patch.object(nap, "_solve_captcha_with_vlm", return_value=(3, "1+2", "")):
+             mock.patch.object(nap, "_solve_captcha_with_vlm", return_value=("ABC123", "", "")):
             ok, token, err, _ = nap._do_login(session, config, "demo_user", "test123")
 
         self.assertFalse(ok)
@@ -236,9 +228,9 @@ class TestCaptchaLoginFlow(unittest.TestCase):
 
     def test_missing_vlm_settings(self):
         with mock.patch.dict(os.environ, {"QZD_VLM": ""}):
-            answer, expression, err = nap._solve_captcha_with_vlm("data:image/png;base64,AAAA")
+            answer, raw, err = nap._solve_captcha_with_vlm("data:image/png;base64,AAAA")
         self.assertIsNone(answer)
-        self.assertEqual(expression, "")
+        self.assertEqual(raw, "")
         self.assertIn("QZD_VLM", err)
 
     def test_malformed_vlm_settings(self):
@@ -264,16 +256,16 @@ class TestCaptchaLoginFlow(unittest.TestCase):
 
 class TestVlmCall(unittest.TestCase):
     def test_request_payload_and_parsing(self):
-        reply = {"choices": [{"message": {"content": '```json\n{"expression": "28÷4", "answer": 7}\n```'}}]}
+        reply = {"choices": [{"message": {"content": '```json\n{"text": "E5HCHT"}\n```'}}]}
         fake_session = FakeSession([FakeResponse(200, reply)])
         env = {
             "QZD_VLM": "https://example.com/v1#test123#test-vision-model",
         }
         with mock.patch.dict(os.environ, env), \
              mock.patch.object(nap.requests, "Session", return_value=fake_session):
-            answer, expression, err = nap._solve_captcha_with_vlm("data:image/png;base64,AAAA")
+            answer, raw, err = nap._solve_captcha_with_vlm("data:image/png;base64,AAAA")
 
-        self.assertEqual((answer, expression, err), (7, "28÷4", ""))
+        self.assertEqual((answer, raw, err), ("E5HCHT", "E5HCHT", ""))
         call = fake_session.calls[0]
         self.assertEqual(call["url"], "https://example.com/v1/chat/completions")
         payload = call["kwargs"]["json"]
@@ -283,7 +275,7 @@ class TestVlmCall(unittest.TestCase):
         self.assertEqual(payload["max_tokens"], 3000)
 
     def test_max_tokens_override(self):
-        reply = {"choices": [{"message": {"content": "8"}}]}
+        reply = {"choices": [{"message": {"content": '{"text": "E5HCHT"}'}}]}
         fake_session = FakeSession([FakeResponse(200, reply)])
         env = {
             "QZD_VLM": "https://example.com/v1#test123#test-vision-model",
@@ -292,21 +284,23 @@ class TestVlmCall(unittest.TestCase):
         with mock.patch.dict(os.environ, env), \
              mock.patch.object(nap.requests, "Session", return_value=fake_session):
             answer, _, _ = nap._solve_captcha_with_vlm("data:image/png;base64,AAAA")
-        self.assertEqual(answer, 8)
+        self.assertEqual(answer, "E5HCHT")
         self.assertEqual(fake_session.calls[0]["kwargs"]["json"]["max_tokens"], 4096)
 
     def test_reasoning_content_fallback(self):
         """思考型模型只回 reasoning_content 时，从思考过程里捞答案。"""
         reply = {"choices": [{"message": {
             "content": "",
-            "reasoning_content": '图中是 3×7=?，计算结果为 21。{"expression": "3×7", "answer": 21}',
+            "reasoning_content": "图中验证码是 E 5 H C H T，共 6 个字符。",
         }}]}
         fake_session = FakeSession([FakeResponse(200, reply)])
         env = {"QZD_VLM": "https://example.com/v1#test123#test-vision-model"}
         with mock.patch.dict(os.environ, env), \
              mock.patch.object(nap.requests, "Session", return_value=fake_session):
-            answer, expression, err = nap._solve_captcha_with_vlm("data:image/png;base64,AAAA")
-        self.assertEqual((answer, expression, err), (21, "3×7", ""))
+            answer, raw, err = nap._solve_captcha_with_vlm("data:image/png;base64,AAAA")
+        self.assertEqual(answer, "E5HCHT")
+        self.assertIn("E 5 H C H T", raw)
+        self.assertEqual(err, "")
 
     def test_empty_content_reports_max_tokens_hint(self):
         reply = {"choices": [{"message": {"content": ""}}]}
